@@ -1,0 +1,67 @@
+# Reusable: maintain the self-heal outcome ledger (branch `ledger.branch`, default self-heal-ledger).
+#   - records self-heal fix commits that were reverted after merge (`reverted-on-main`): the
+#     revert rate, the number nobody else publishes
+#   - regenerates SUMMARY.md on the ledger branch and the run's step summary
+# Runs no PR code and no agent; the ledger is written only by this job, `publish` in
+# self-heal.yml, and the /heal command job.
+name: self-heal-ledger
+
+on:
+  workflow_call:
+    inputs:
+      policy_dir:
+        type: string
+        default: .github/self-heal
+      kit_path:
+        type: string
+        default: tools/self-heal
+      lookback:
+        description: How far back to scan the default branch for reverts (git --since)
+        type: string
+        default: 30 days ago
+
+jobs:
+  ledger:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      KIT: ${{ github.workspace }}/${{ inputs.kit_path }}
+      GIT_CONFIG_GLOBAL: /dev/null
+      GIT_CONFIG_NOSYSTEM: '1'
+    steps:
+      - name: Checkout default branch (full history)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Push token
+        id: app
+        if: vars.SELF_HEAL_APP_ID != ''
+        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
+        with:
+          app-id: ${{ vars.SELF_HEAL_APP_ID }}
+          private-key: ${{ secrets.SELF_HEAL_APP_PRIVATE_KEY }}
+
+      - name: Update ledger
+        env:
+          PUSH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+          LOOKBACK: ${{ inputs.lookback }}
+        run: |
+          mkdir -p .ledger
+          node "$KIT/bin/load-config.mjs" "$KIT/defaults.yml" "${{ inputs.policy_dir }}/config.yml" > .ledger/config.json
+          [ "$(jq -r .ledger.enabled .ledger/config.json)" = true ] || { echo "::notice::ledger disabled"; exit 0; }
+          branch=$(jq -r .ledger.branch .ledger/config.json)
+          window=$(jq -r .ledger.report_window_days .ledger/config.json)
+          gh api -H "Accept: application/vnd.github.raw" "repos/$REPO/contents/ledger.jsonl?ref=$branch" > .ledger/ledger.jsonl 2>/dev/null || : > .ledger/ledger.jsonl
+          node "$KIT/bin/ledger.mjs" main-reverts .ledger/ledger.jsonl "$LOOKBACK" HEAD > .ledger/new.jsonl
+          echo "new reverted-on-main records: $(wc -l < .ledger/new.jsonl)"
+          cat .ledger/ledger.jsonl .ledger/new.jsonl > .ledger/all.jsonl
+          node "$KIT/bin/ledger.mjs" report .ledger/all.jsonl "$window" > .ledger/SUMMARY.md
+          cat .ledger/SUMMARY.md >> "$GITHUB_STEP_SUMMARY"
+          bash "$KIT/bin/ledger-push.sh" "$REPO" "$branch" .ledger/new.jsonl .ledger/SUMMARY.md

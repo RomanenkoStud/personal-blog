@@ -12,7 +12,7 @@
 #     pull_request run for the current head; the head must not have moved; the guard
 #     re-checks the patch with the default branch's policy before commit
 #   - revert: a plain `git revert` of a commit carrying the Self-Heal trailer
-# Every outcome is posted with a marker, so applied/rejected/reverted counts are a ledger.
+# Every outcome is posted with a marker on the PR and appended to the cross-PR ledger branch.
 name: self-heal-command
 
 on:
@@ -210,6 +210,27 @@ jobs:
             [ "$RETRIGGERS" = true ] || echo "_CI will not re-run on this push (pushed with GITHUB_TOKEN). Configure a self-heal GitHub App or \`SELF_HEAL_TOKEN\`._"
             echo; echo "<!-- self-heal:run route=$ROUTE head=$new action=$action run=$SRC_RUN -->"
           } | gh pr comment "$PR" --body-file -
+
+      - name: Ledger
+        if: success() && (steps.find.outputs.cmd == 'apply' || steps.find.outputs.cmd == 'reject' || steps.find.outputs.cmd == 'revert')
+        env:
+          PUSH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+          CMD: ${{ steps.find.outputs.cmd }}
+          ROUTE: ${{ steps.find.outputs.route || steps.revert.outputs.route }}
+          SRC_RUN: ${{ steps.find.outputs.run || steps.revert.outputs.run }}
+          REASON: ${{ steps.find.outputs.reason }}
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+        run: |
+          [ "$(jq -r .ledger.enabled .cmd/config.json)" = true ] || exit 0
+          case "$CMD" in apply) action=applied;; reject) action=rejected;; revert) action=reverted;; esac
+          reason=""; [ "$CMD" = reject ] && reason="$REASON"
+          jq -nc --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg repo "$REPO" --argjson pr "$PR" --arg run "${SRC_RUN:-0}" \
+            --arg route "$ROUTE" --arg action "$action" --arg actor "$ACTOR" --arg reason "$reason" \
+            '{v: 1, ts: $ts, repo: $repo, pr: $pr, run: $run, route: $route, action: $action, actor: $actor}
+             + (if $reason != "" then {reason: $reason} else {} end)' > .cmd/ledger-record.jsonl
+          cat .cmd/ledger-record.jsonl
+          bash "$KIT/bin/ledger-push.sh" "$REPO" "$(jq -r .ledger.branch .cmd/config.json)" .cmd/ledger-record.jsonl
 
       - name: Report unexpected failure
         if: failure() && hashFiles('.cmd/refused') == ''

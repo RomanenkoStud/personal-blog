@@ -8,12 +8,15 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 
+// Arrays an overlay APPENDS to instead of replacing: guardrails (so a repo can add rules but never
+// drop the kit's), and the firewall allowlist (so a repo adds its endpoints to what the kit needs).
 const SAFETY_FLOOR = [
   'guard.protected_paths',
   'guard.forbidden_patterns',
   'guard.test_file_patterns',
   'heal.protected_branches',
   'migrations.protected_paths',
+  'sandbox.allowed_endpoints',
 ];
 
 export function parseYaml(file) {
@@ -57,7 +60,10 @@ export function resolve(defaults, overlay = {}) {
     marketplaces: cfg.agent.marketplaces.join('\n'),
     route_tools: Object.fromEntries(Object.entries(cfg.routes).map(([n, r]) => [n, tools(r.allowed_tools)])),
     migrations_tools: tools(cfg.migrations.allowed_tools),
+    // Read-only agents still need Write for their verdict file; the hook limits it to that file.
     review_tools: [...new Set([...cfg.agent.base_tools, 'Write'])].join(','),
+    triage_tools: [...new Set([...cfg.agent.base_tools, 'Write'])].join(','),
+    allowed_endpoints: (cfg.sandbox?.allowed_endpoints ?? []).join(' '),
   };
   return cfg;
 }

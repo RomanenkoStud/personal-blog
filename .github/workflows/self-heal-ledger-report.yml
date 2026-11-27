@@ -1,0 +1,14 @@
+# Weekly self-heal ledger upkeep: reverts after merge, and the SUMMARY.md report on the ledger branch.
+name: Self-heal ledger
+
+on:
+  schedule:
+    - cron: '17 6 * * 1'   # Mondays 06:17 UTC
+  workflow_dispatch:
+
+jobs:
+  ledger:
+    permissions:
+      contents: write
+    uses: ./.github/workflows/self-heal-ledger.yml
+    secrets: inherit
