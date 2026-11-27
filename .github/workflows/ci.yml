@@ -24,12 +24,12 @@ jobs:
       - uses: ./.github/actions/setup
       - run: npm run lint
 
-  # Not routed to a healer: the kit's guardrails are fixed by humans only.
+  # Not routed to a healer: the kits' guardrails (self-heal, harness) are fixed by humans only.
   kit-tests:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: node --test tools/self-heal/test/*.test.mjs
+      - run: node --test tools/self-heal/test/*.test.mjs tools/harness/test/*.test.mjs
 
   build:
     runs-on: ubuntu-latest

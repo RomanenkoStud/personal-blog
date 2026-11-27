@@ -6,7 +6,7 @@ import astro from 'eslint-plugin-astro';
 import globals from 'globals';
 
 export default tseslint.config(
-  { ignores: ['dist/', '.astro/', '.wrangler/', 'node_modules/', 'tmp/', 'worker-configuration.d.ts'] },
+  { ignores: ['dist/', '.astro/', '.wrangler/', 'node_modules/', 'tmp/', '.harness/', 'worker-configuration.d.ts'] },
   js.configs.recommended,
   ...tseslint.configs.recommended,
   ...astro.configs.recommended,

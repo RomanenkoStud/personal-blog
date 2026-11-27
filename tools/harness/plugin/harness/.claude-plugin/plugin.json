@@ -1,0 +1,8 @@
+{
+  "name": "harness",
+  "version": "0.1.0",
+  "description": "Ticket in, draft PR out. The main session dispatches worker agents and writes no code; gates (rubric + judge, verdict by script) and hooks enforce each stage; the human approves route, plan and every remote write.",
+  "author": { "name": "Pavlo Romanenko" },
+  "license": "MIT",
+  "keywords": ["workflow", "agents", "quality-gates", "hooks", "guardrails"]
+}
