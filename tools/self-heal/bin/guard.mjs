@@ -4,6 +4,8 @@
 //
 // usage: guard.mjs <route|migrations> <config.json> [applied-migrations.txt]
 //   <route> is any key of config.routes (tests, build, …): the shared guard floor applies to all.
+//   env SELF_HEAL_CLASS (the triage class of an agent fix): code-regression may not touch tests,
+//   stale-test may touch only tests. Unset for deterministic autofix.
 // prints violations, exits 1 if any; prints changed files to stdout on success.
 import { execFileSync } from 'node:child_process';
 import { readFileSync, existsSync } from 'node:fs';
@@ -41,7 +43,7 @@ export function addedLines(files) {
   }
 }
 
-export function check(mode, cfg, files, added, applied = []) {
+export function check(mode, cfg, files, added, applied = [], { cls = '' } = {}) {
   const v = [];
   if (files.length === 0) v.push('agent made no changes');
   if (mode === 'migrations') return [...v, ...checkMigrations(cfg, files, applied)];
@@ -54,8 +56,12 @@ export function check(mode, cfg, files, added, applied = []) {
     if (hit) v.push(`touched protected path ${path} (${hit})`);
   }
   const testRe = cfg.guard.test_file_patterns.map((p) => new RegExp(p));
+  const isTest = (path) => testRe.some((re) => re.test(path));
   for (const { status, path } of files) {
-    if (status.includes('D') && testRe.some((re) => re.test(path))) v.push(`deleted test file ${path}`);
+    if (status.includes('D') && isTest(path)) v.push(`deleted test file ${path}`);
+    // The triage class bounds the fix (the hook enforces the same live; this is the boundary).
+    if (cls === 'code-regression' && isTest(path)) v.push(`code-regression fix touched test ${path}`);
+    if (cls === 'stale-test' && !isTest(path)) v.push(`stale-test fix touched non-test ${path}`);
   }
   for (const pat of cfg.guard.forbidden_patterns) {
     const re = new RegExp(pat);
@@ -87,7 +93,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     ? readFileSync(appliedFile, 'utf8').split('\n').map((s) => s.trim()).filter(Boolean)
     : [];
   const files = changedFiles();
-  const violations = check(mode, cfg, files, addedLines(files), applied);
+  const violations = check(mode, cfg, files, addedLines(files), applied, { cls: process.env.SELF_HEAL_CLASS ?? '' });
   if (violations.length) {
     for (const x of violations) console.error(`::error::self-heal guard: ${x}`);
     process.exit(1);

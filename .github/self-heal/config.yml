@@ -12,7 +12,9 @@ agent:
   #   method_skills: [superpowers:systematic-debugging, superpowers:verification-before-completion]
 
 sandbox:
-  egress: block             # only the kit's endpoints (tools/self-heal/defaults.yml) are reachable
+  # audit until one real run's harden-runner report confirms the allowlist; then `block`
+  # (only the kit's endpoints in tools/self-heal/defaults.yml, plus any added here, are reachable).
+  egress: audit
 
 runtime:
   node: "22"

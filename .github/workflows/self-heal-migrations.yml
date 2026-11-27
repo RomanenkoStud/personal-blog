@@ -111,13 +111,13 @@ jobs:
               || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends bubblewrap socat > /dev/null; } \
               || echo "::warning::bubblewrap unavailable: secrets are still scrubbed, without PID isolation"
             [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] && sudo sysctl -qw kernel.apparmor_restrict_unprivileged_userns=0
-            echo "scrub=1" >> "$GITHUB_OUTPUT"
+            echo "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1" >> "$GITHUB_ENV"
           else
-            echo "scrub=0" >> "$GITHUB_OUTPUT"
+            echo "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=0" >> "$GITHUB_ENV"
           fi
+          node "$KIT/bin/skills.mjs" fetch $cfg "$RUNNER_TEMP/self-heal-skills" > "$hooks/plugin-dirs.txt"
           args="--plugin-dir $KIT/plugin/self-heal"
-          while read -r d; do [ -n "$d" ] && args="$args --plugin-dir $d"; done \
-            < <(node "$KIT/bin/skills.mjs" fetch $cfg "$RUNNER_TEMP/self-heal-skills")
+          while read -r d; do [ -n "$d" ] && args="$args --plugin-dir $d"; done < "$hooks/plugin-dirs.txt"
           echo "plugin_args=$args" >> "$GITHUB_OUTPUT"
           echo "fixer_settings=$(node "$KIT/bin/hook.mjs" setup $cfg migrations "$hooks" "" "" .heal/snapshot/applied.txt)" >> "$GITHUB_OUTPUT"
           echo "judge_settings=$(node "$KIT/bin/hook.mjs" setup $cfg judge "$hooks")" >> "$GITHUB_OUTPUT"
@@ -129,7 +129,7 @@ jobs:
         with:
           egress-policy: ${{ steps.sandbox.outputs.egress }}
           allowed-endpoints: ${{ fromJSON(steps.cfg.outputs.json).computed.allowed_endpoints }}
-          disable-sudo: true
+          disable-sudo-and-containers: true
 
       - name: Reproduce
         id: repro
@@ -153,8 +153,6 @@ jobs:
       - name: Fix (self-heal:heal-migrations)
         if: steps.repro.outputs.go
         uses: anthropics/claude-code-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1
-        env:
-          CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: ${{ steps.sandbox.outputs.scrub }}
         with:
           settings: ${{ steps.sandbox.outputs.fixer_settings }}
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -188,8 +186,6 @@ jobs:
       - name: Review (self-heal:review-fix)
         if: steps.guard.outcome == 'success' && fromJSON(steps.cfg.outputs.json).migrations.review.enabled
         uses: anthropics/claude-code-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1
-        env:
-          CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: ${{ steps.sandbox.outputs.scrub }}
         with:
           settings: ${{ steps.sandbox.outputs.judge_settings }}
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}

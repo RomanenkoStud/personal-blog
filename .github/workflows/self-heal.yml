@@ -168,14 +168,15 @@ jobs:
               || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends bubblewrap socat > /dev/null; } \
               || echo "::warning::bubblewrap unavailable: secrets are still scrubbed, without PID isolation"
             [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] && sudo sysctl -qw kernel.apparmor_restrict_unprivileged_userns=0
-            echo "scrub=1" >> "$GITHUB_OUTPUT"
+            # claude-code-action reads this from the workflow/job environment.
+            echo "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1" >> "$GITHUB_ENV"
           else
-            echo "scrub=0" >> "$GITHUB_OUTPUT"
+            echo "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=0" >> "$GITHUB_ENV"
           fi
           # Third-party method skills at their pinned commits, only the skills the config lists.
+          node "$KIT/bin/skills.mjs" fetch $cfg "$RUNNER_TEMP/self-heal-skills" > "$HOOKS/plugin-dirs.txt"
           args="--plugin-dir $KIT/plugin/self-heal"
-          while read -r d; do [ -n "$d" ] && args="$args --plugin-dir $d"; done \
-            < <(node "$KIT/bin/skills.mjs" fetch $cfg "$RUNNER_TEMP/self-heal-skills")
+          while read -r d; do [ -n "$d" ] && args="$args --plugin-dir $d"; done < "$HOOKS/plugin-dirs.txt"
           echo "plugin_args=$args" >> "$GITHUB_OUTPUT"
           # Hooks for the read-only agents now; the fixer's depends on the triage class.
           echo "triage_settings=$(node "$KIT/bin/hook.mjs" setup $cfg triage "$HOOKS" "$ROUTE")" >> "$GITHUB_OUTPUT"
@@ -188,7 +189,7 @@ jobs:
         with:
           egress-policy: ${{ steps.sandbox.outputs.egress }}
           allowed-endpoints: ${{ fromJSON(steps.cfg.outputs.json).computed.allowed_endpoints }}
-          disable-sudo: true   # PR code must not be able to lift the firewall
+          disable-sudo-and-containers: true   # PR code must not be able to lift the firewall
 
       - uses: actions/setup-node@v4
         if: steps.gate.outputs.go && fromJSON(steps.cfg.outputs.json).runtime.node != ''
@@ -246,8 +247,6 @@ jobs:
         if: steps.repro.outputs.go && steps.autofix.outputs.fixed != 'true' && steps.route.outputs.skill != ''
         continue-on-error: true
         uses: anthropics/claude-code-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1
-        env:
-          CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: ${{ steps.sandbox.outputs.scrub }}
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -263,6 +262,21 @@ jobs:
             --model ${{ fromJSON(steps.cfg.outputs.json).agent.triage.model }}
             --max-turns ${{ fromJSON(steps.cfg.outputs.json).agent.triage.max_turns }}
             --allowedTools "${{ fromJSON(steps.cfg.outputs.json).computed.triage_tools }}"
+
+      - name: Usage (triage)
+        if: always() && steps.triage.outcome != 'skipped' && steps.triage.outcome != ''
+        env:
+          EXEC: ${{ steps.triage.outputs.execution_file }}
+        run: |
+          # Every claude-code-action run writes the same $RUNNER_TEMP file: read it before the next agent.
+          if [ -n "$EXEC" ] && [ -f "$EXEC" ]; then
+            jq -c '[.[]? | select(.type == "result")] | last // {} |
+              {cost_usd: .total_cost_usd, turns: .num_turns, ms: .duration_ms}' "$EXEC" > "$HOOKS/usage-triage.json" 2>/dev/null \
+              || echo null > "$HOOKS/usage-triage.json"
+            rm -f "$EXEC"
+          else
+            echo null > "$HOOKS/usage-triage.json"
+          fi
 
       - name: Triage result → fixer scope
         id: scope
@@ -289,8 +303,6 @@ jobs:
         if: steps.scope.outputs.fixable == 'true'
         continue-on-error: true
         uses: anthropics/claude-code-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1
-        env:
-          CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: ${{ steps.sandbox.outputs.scrub }}
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -310,6 +322,21 @@ jobs:
             --max-turns ${{ fromJSON(steps.cfg.outputs.json).agent.max_turns }}
             --allowedTools "${{ steps.route.outputs.tools }}"
 
+      - name: Usage (fixer)
+        if: always() && steps.fix.outcome != 'skipped' && steps.fix.outcome != ''
+        env:
+          EXEC: ${{ steps.fix.outputs.execution_file }}
+        run: |
+          # Every claude-code-action run writes the same $RUNNER_TEMP file: read it before the next agent.
+          if [ -n "$EXEC" ] && [ -f "$EXEC" ]; then
+            jq -c '[.[]? | select(.type == "result")] | last // {} |
+              {cost_usd: .total_cost_usd, turns: .num_turns, ms: .duration_ms}' "$EXEC" > "$HOOKS/usage-fixer.json" 2>/dev/null \
+              || echo null > "$HOOKS/usage-fixer.json"
+            rm -f "$EXEC"
+          else
+            echo null > "$HOOKS/usage-fixer.json"
+          fi
+
       - name: Guard
         id: guard
         if: steps.repro.outputs.go && steps.scope.outputs.fixable != 'false'
@@ -319,6 +346,7 @@ jobs:
           FINGERPRINT: ${{ runner.temp }}/self-heal-fingerprint
           ROUTE: ${{ steps.route.outputs.route }}
           CONFIG_JSON: ${{ steps.cfg.outputs.json }}
+          SELF_HEAL_CLASS: ${{ steps.scope.outputs.classification }}   # empty for autofix-only runs
         run: |
           # The fixer can write anywhere in the workspace: re-establish everything this step trusts.
           printf '%s' "$CONFIG_JSON" > .heal/config.json
@@ -340,8 +368,6 @@ jobs:
         if: steps.guard.outcome == 'success' && steps.route.outputs.review == 'true' && steps.autofix.outputs.fixed != 'true'
         continue-on-error: true
         uses: anthropics/claude-code-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1
-        env:
-          CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: ${{ steps.sandbox.outputs.scrub }}
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -358,6 +384,21 @@ jobs:
             --max-turns ${{ steps.route.outputs.review_turns }}
             --allowedTools "${{ fromJSON(steps.cfg.outputs.json).computed.review_tools }}"
 
+      - name: Usage (judge)
+        if: always() && steps.review.outcome != 'skipped' && steps.review.outcome != ''
+        env:
+          EXEC: ${{ steps.review.outputs.execution_file }}
+        run: |
+          # Every claude-code-action run writes the same $RUNNER_TEMP file: read it before the next agent.
+          if [ -n "$EXEC" ] && [ -f "$EXEC" ]; then
+            jq -c '[.[]? | select(.type == "result")] | last // {} |
+              {cost_usd: .total_cost_usd, turns: .num_turns, ms: .duration_ms}' "$EXEC" > "$HOOKS/usage-judge.json" 2>/dev/null \
+              || echo null > "$HOOKS/usage-judge.json"
+            rm -f "$EXEC"
+          else
+            echo null > "$HOOKS/usage-judge.json"
+          fi
+
       - name: Collect results
         if: always() && steps.repro.outputs.go
         env:
@@ -370,9 +411,6 @@ jobs:
           AUTOFIXED: ${{ steps.autofix.outputs.fixed == 'true' }}
           FIXER_FAILED: ${{ steps.fix.outcome == 'failure' }}
           TRIAGE_RAN: ${{ steps.scope.outcome == 'success' }}
-          TRIAGE_EXEC: ${{ steps.triage.outputs.execution_file }}
-          FIX_EXEC: ${{ steps.fix.outputs.execution_file }}
-          REVIEW_EXEC: ${{ steps.review.outputs.execution_file }}
         run: |
           printf '%s' "$CONFIG_JSON" > .heal/config.json
           POLICY_CLEAN=true
@@ -392,11 +430,14 @@ jobs:
             --argjson autofixed "$AUTOFIXED" --argjson fixer_failed "$FIXER_FAILED" --argjson triage "$TRIAGE_RAN" \
             '{guard_ok: $guard, review_ok: $review, review_untampered: $untampered, autofixed: $autofixed,
               fixer_failed: $fixer_failed, triage_ran: $triage}' > .heal/signals.json
-          # Agent cost, turns and time, from each claude-code-action execution log.
-          usage() { [ -n "$1" ] && [ -f "$1" ] && jq -c '[.[]? | select(.type == "result")] | last // {} |
-            {cost_usd: (.total_cost_usd // 0), turns: (.num_turns // 0), ms: (.duration_ms // 0)}' "$1" 2>/dev/null || echo null; }
-          jq -n --argjson t "$(usage "$TRIAGE_EXEC")" --argjson f "$(usage "$FIX_EXEC")" --argjson r "$(usage "$REVIEW_EXEC")" \
-            '{triage: $t, fixer: $f, judge: $r} | . + {total_cost_usd: ([.[] | .cost_usd? // 0] | add), total_turns: ([.[] | .turns? // 0] | add)}' > .heal/costs.json
+          # Agent cost, turns and time (captured after each agent step). null = unknown, never $0.
+          u() { jq -c . "$HOOKS/usage-$1.json" 2>/dev/null || echo null; }
+          jq -n --argjson t "$(u triage)" --argjson f "$(u fixer)" --argjson r "$(u judge)" '
+            {triage: $t, fixer: $f, judge: $r}
+            | [.triage, .fixer, .judge] as $all
+            | . + {total_cost_usd: (if any($all[]; . != null and .cost_usd == null) then null
+                                    else ([$all[] | .cost_usd? // 0] | add) end),
+                   total_turns: ([$all[] | .turns? // 0] | add)}' > .heal/costs.json
           jq -c . .heal/signals.json .heal/costs.json
           # Package the fix for publish (which re-applies it through the guard on a clean runner).
           if [ "$GUARD_OK" = true ] && [ -s .heal/changed.txt ]; then
@@ -564,6 +605,7 @@ jobs:
       - name: Push token
         id: app
         if: vars.SELF_HEAL_APP_ID != ''
+        continue-on-error: true   # a misconfigured App must not swallow the proposal or diagnosis
         uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
         with:
           app-id: ${{ vars.SELF_HEAL_APP_ID }}
@@ -590,6 +632,8 @@ jobs:
           mkdir -p .heal && cp ../.heal/config.json .heal/config.json
           git apply --index ../.heal/fix.patch
           git reset -q   # the guard inspects the working tree, as in the healing run
+          export SELF_HEAL_CLASS=$(jq -r 'if (.autofixed // false) then "" else "x" end' ../.heal/signals.json 2>/dev/null)
+          [ "$SELF_HEAL_CLASS" = x ] && SELF_HEAL_CLASS=$(jq -r '.classification // ""' ../.heal/triage.json 2>/dev/null)
           node "$KIT/bin/guard.mjs" "$ROUTE" .heal/config.json > .heal/changed.txt
           tr '\n' '\0' < .heal/changed.txt | xargs -0 git add -A --
           git config user.name "self-heal[bot]"

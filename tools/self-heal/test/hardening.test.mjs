@@ -233,3 +233,32 @@ test('config: firewall allowlist is appended, triage tools are read-only', () =>
   assert.ok(!tri.includes('Edit') && tri.includes('Write') && tri.includes('Read'));
   assert.equal(c.routes.tests.earn.min_accepted, 0);
 });
+
+// ── review fixes: the guard enforces the triage scope; the hook fails closed ──────
+
+import { check } from '../bin/guard.mjs';
+import { execFileSync } from 'node:child_process';
+
+test('guard: the triage class bounds the patch (the boundary, not just the hook)', () => {
+  const f = (path) => ({ path, status: ' M' });
+  assert.match(check('tests', cfg(), [f('src/a.test.ts')], [], [], { cls: 'code-regression' }).join(), /touched test/);
+  assert.match(check('tests', cfg(), [f('src/a.ts')], [], [], { cls: 'stale-test' }).join(), /touched non-test/);
+  assert.deepEqual(check('tests', cfg(), [f('src/a.ts')], [], [], { cls: 'code-regression' }), []);
+  assert.deepEqual(check('tests', cfg(), [f('src/a.ts'), f('src/a.test.ts')], [], []), [], 'no class (autofix): no scope rule');
+});
+
+test('hook CLI fails closed on an internal error', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hookcli-'));
+  const policyFile = join(dir, 'bad.policy.json');
+  writeFileSync(policyFile, JSON.stringify({ ...pol('fixer', { cls: 'code-regression' }), deny: ['('] })); // invalid regex
+  let status = 0, stderr = '';
+  try {
+    execFileSync('node', [fileURLToPath(new URL('../bin/hook.mjs', import.meta.url)), 'pre', policyFile],
+      { input: JSON.stringify(edit(`${WS}/src/a.ts`)), stdio: 'pipe' });
+  } catch (e) {
+    status = e.status;
+    stderr = String(e.stderr);
+  }
+  assert.equal(status, 2);
+  assert.match(stderr, /internal error/);
+});

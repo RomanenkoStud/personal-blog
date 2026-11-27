@@ -172,12 +172,19 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       process.exit(2);
     }
     if (phase === 'pre') {
-      const state = readJson(policy.state, {});
-      const { allow, reason, state: next } = evaluate(policy, event, state);
-      if (policy.state) writeFileSync(policy.state, JSON.stringify(next));
-      if (!allow) {
-        audit(policy, { event: 'denied', tool: event.tool_name, target: summarize(event.tool_name, event.tool_input), reason });
-        process.stderr.write(reason + '\n');
+      // Fail CLOSED: any error here (bad regex, odd input, unwritable state) must block the call,
+      // because a non-2 exit lets Claude Code proceed.
+      try {
+        const state = readJson(policy.state, {});
+        const { allow, reason, state: next } = evaluate(policy, event, state);
+        if (!allow) {
+          audit(policy, { event: 'denied', tool: event.tool_name, target: summarize(event.tool_name, event.tool_input), reason });
+          process.stderr.write(reason + '\n');
+          process.exit(2);
+        }
+        if (policy.state) writeFileSync(policy.state, JSON.stringify(next));
+      } catch (e) {
+        process.stderr.write(`self-heal hook: internal error (${String(e?.message ?? e).slice(0, 200)}); refusing tool call\n`);
         process.exit(2);
       }
     } else if (phase === 'post') {
