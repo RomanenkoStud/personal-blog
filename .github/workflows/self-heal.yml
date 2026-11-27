@@ -9,8 +9,8 @@
 #            GitHub: it uploads a patch plus structured results as an artifact.
 #   publish  never runs PR code or an agent. On a fresh runner, with policy from the default
 #            branch, it re-checks PR policy, budget and earned autonomy, decides, re-applies
-#            the patch through the guard, and is the only job that comments, pushes, or
-#            writes the outcome ledger.
+#            the patch through the guard, and is the only job that comments or pushes. Its
+#            comment markers are the outcome ledger (route, class, cost, seconds, files).
 #
 # Agents, each with one job and only its tools (a PreToolUse hook enforces the scope live):
 #   triage (read-only) → classifies; its class picks the fixer's edit scope, or no fixer
@@ -45,7 +45,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
-      contents: read          # read-only: nothing in this job can push, comment or write the ledger
+      contents: read          # read-only: nothing in this job can push or comment
       pull-requests: read
       actions: read
     outputs:
@@ -504,7 +504,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      contents: write         # the only job that pushes (fix, ledger)
+      contents: write         # the only job that pushes
       pull-requests: write    # and comments
       actions: read
     env:
@@ -572,9 +572,14 @@ jobs:
           gh api "repos/$REPO/pulls/$PR/commits" --paginate --jq '.[].commit.message' > .heal/commits.txt
           gh api "repos/$REPO/issues/$PR/comments" --paginate --slurp > .heal/comments.json
           node "$KIT/bin/heal.mjs" budget $cfg "$ROUTE" "$HEAD_SHA" .heal/commits.txt .heal/comments.json > .heal/budget.json
-          branch=$(jq -r .ledger.branch $cfg)
-          gh api -H "Accept: application/vnd.github.raw" "repos/$REPO/contents/ledger.jsonl?ref=$branch" > .heal/ledger.jsonl 2>/dev/null || : > .heal/ledger.jsonl
-          node "$KIT/bin/ledger.mjs" earn $cfg "$ROUTE" .heal/ledger.jsonl > .heal/earn.json
+          # Earned autonomy reads the outcome markers in this repo's PR comments (only when enabled).
+          if [ "$(jq -r --arg r "$ROUTE" '.routes[$r].earn.min_accepted // 0' $cfg)" != 0 ]; then
+            days=$(jq -r --arg r "$ROUTE" '.routes[$r].earn.window_days // 90' $cfg)
+            gh api "repos/$REPO/issues/comments?since=$(date -u -d "-$days days" +%Y-%m-%dT%H:%M:%SZ)&per_page=100" --paginate --slurp > .heal/repo-comments.json
+            node "$KIT/bin/ledger.mjs" earn $cfg "$ROUTE" .heal/repo-comments.json > .heal/earn.json
+          else
+            echo '{"ceiling": "auto", "reason": ""}' > .heal/earn.json
+          fi
           export CEILING="$(jq -r .ceiling .heal/policy.json),$(jq -r '.ceiling // "diagnose"' .heal/budget.json),$(jq -r .ceiling .heal/earn.json)"
           export CEILING_REASONS="$(jq -r .reason .heal/policy.json)
           $(jq -r .reason .heal/budget.json)
@@ -601,6 +606,19 @@ jobs:
             echo "action=propose" >> "$GITHUB_OUTPUT"
           fi
           jq . .heal/decision.json
+
+      - name: Marker fields (the outcome record)
+        if: always()
+        run: |
+          # Every value is sanitised to [a-z0-9.-]: markers are split on spaces and '='.
+          cls=$(jq -r '.classification // empty' .heal/result.json 2>/dev/null || true)
+          [ -n "$cls" ] || cls=$(jq -r '.classification // empty' .heal/triage.json 2>/dev/null || true)
+          cls=$(printf '%s' "${cls:-none}" | tr -cd 'a-z0-9-' | head -c 40)
+          cost=$(jq -r 'if (.total_cost_usd | type) == "number" then (.total_cost_usd * 10000 | round / 10000) else "null" end' .heal/costs.json 2>/dev/null || echo null)
+          cost=$(printf '%s' "$cost" | tr -cd '0-9.nul')
+          files=$( [ -f .heal/changed.txt ] && wc -l < .heal/changed.txt | tr -cd '0-9' || echo 0)
+          seconds=$(( $(date +%s) - ${STARTED:-$(date +%s)} ))
+          echo "MARKER_FIELDS=class=$cls cost=${cost:-null} seconds=$seconds files=${files:-0}" | tee -a "$GITHUB_ENV"
 
       - name: Push token
         id: app
@@ -650,7 +668,7 @@ jobs:
               jq -r '.risks[]? | "- ⚠️ \(.)"' ../.heal/verdict.json | sed 's/<!--/\&lt;!--/g'
             fi
             [ "$RETRIGGERS" = true ] || { echo; echo "_CI will not re-run on this push (pushed with GITHUB_TOKEN). Configure a self-heal GitHub App or \`SELF_HEAL_TOKEN\`._"; }
-            echo; echo "<!-- $MARKER_BASE action=auto run=${{ github.run_id }} -->"
+            echo; echo "<!-- $MARKER_BASE action=auto run=${{ github.run_id }} $MARKER_FIELDS -->"
           } | gh pr comment "$PR" --body-file -
 
       - name: Report publish failure
@@ -680,7 +698,7 @@ jobs:
             echo "gh run download ${{ github.run_id }} -R $REPO -n self-heal-patch -D .heal/proposal && git apply .heal/proposal/fix.patch"
             echo '```'
             [ -n "$DEFERRED" ] && { echo; echo "_Also failing: \`$DEFERRED\` — handled once this one is green._"; }
-            echo; echo "<!-- $MARKER_BASE action=propose run=${{ github.run_id }} -->"
+            echo; echo "<!-- $MARKER_BASE action=propose run=${{ github.run_id }} $MARKER_FIELDS -->"
           } | gh pr comment "$PR" --body-file -
 
       - name: Report diagnosis
@@ -690,39 +708,18 @@ jobs:
             echo "🩹 **Self-heal did not offer a fix** for \`$ROUTE\`. ([run]($RUN_URL))"
             if [ -f .heal/decision.json ]; then jq -r '.reasons[] | select(. != "") | "- \(.)"' .heal/decision.json | sed 's/<!--/\&lt;!--/g'; else echo "- the pipeline failed before a decision"; fi
             echo; echo "**Diagnosis:**"; sed 's/<!--/\&lt;!--/g' .heal/summary.md 2>/dev/null || echo "_none produced_"
-            echo; echo "<!-- $MARKER_BASE action=diagnose run=${{ github.run_id }} -->"
+            echo; echo "<!-- $MARKER_BASE action=diagnose run=${{ github.run_id }} $MARKER_FIELDS -->"
           } | gh pr comment "$PR" --body-file -
 
       - name: Report no repro
         if: env.STAGE == 'norepro'
         run: |
           gh pr comment "$PR" --body "🩹 \`$ROUTE\` failed in CI but passes on re-run — likely flaky or a transient environment issue. Not auto-fixing. ([run]($RUN_URL))
-          <!-- $MARKER_BASE action=no-repro run=${{ github.run_id }} -->"
+          <!-- $MARKER_BASE action=no-repro run=${{ github.run_id }} $MARKER_FIELDS -->"
 
       - name: Report skipped
         if: env.STAGE == 'notice'
         run: sed 's/<!--/\&lt;!--/g' .heal/notice.md | head -c 2000 | gh pr comment "$PR" --body-file -
-
-      - name: Ledger
-        if: always() && fromJSON(steps.cfg.outputs.json).ledger.enabled && env.STAGE != 'notice'
-        env:
-          PUSH_TOKEN: ${{ steps.app.outputs.token || github.token }}
-          ACTION: ${{ steps.auto.outcome == 'failure' && 'diagnose' || steps.decide.outputs.action || (env.STAGE == 'norepro' && 'no-repro') || 'diagnose' }}
-        run: |
-          j() { jq -c "$1" ".heal/$2" 2>/dev/null || echo null; }
-          jq -nc --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg repo "$REPO" --argjson pr "$PR" --arg run "${{ github.run_id }}" \
-            --arg route "$ROUTE" --arg head "$HEAD_SHA" --arg action "$ACTION" --argjson seconds "$(( $(date +%s) - ${STARTED:-$(date +%s)} ))" \
-            --argjson triage "$(j '.classification' triage.json)" --argjson cls "$(j '.classification' result.json)" \
-            --argjson fixer_conf "$(j '.confidence' result.json)" --argjson verdict "$(j '.verdict' verdict.json)" \
-            --argjson judge_conf "$(j '.confidence' verdict.json)" --argjson cost "$(j '.total_cost_usd' costs.json)" \
-            --argjson turns "$(j '.total_turns' costs.json)" --argjson reasons "$(j '.reasons' decision.json)" \
-            --argjson files "$( [ -f .heal/changed.txt ] && wc -l < .heal/changed.txt || echo 0)" \
-            '{v: 1, ts: $ts, repo: $repo, pr: $pr, run: $run, route: $route, head: $head, action: $action,
-              triage: $triage, classification: $cls, fixer_confidence: $fixer_conf, judge_verdict: $verdict,
-              judge_confidence: $judge_conf, files: $files, cost_usd: $cost, turns: $turns, seconds: $seconds,
-              reasons: $reasons}' > .heal/ledger-record.jsonl
-          cat .heal/ledger-record.jsonl
-          bash "$KIT/bin/ledger-push.sh" "$REPO" "$(jq -r .ledger.branch .heal/config.json)" .heal/ledger-record.jsonl
 
       - name: Summary
         if: always()

@@ -9,7 +9,8 @@ import { resolve, parseYaml } from '../bin/load-config.mjs';
 import { decide, triage } from '../bin/heal.mjs';
 import { evaluate, policyFor, setup } from '../bin/hook.mjs';
 import { validateSources, fetchSources } from '../bin/skills.mjs';
-import { parse, stats, earn, report, mainReverts } from '../bin/ledger.mjs';
+import { records, stats, earn, report } from '../bin/ledger.mjs';
+import { marker } from '../bin/heal.mjs';
 
 const kit = fileURLToPath(new URL('..', import.meta.url));
 const defaults = parseYaml(`${kit}/defaults.yml`);
@@ -169,58 +170,70 @@ test('skills: packages only the listed skills, at the pinned commit', () => {
     { git: (a, c) => (a[0] === 'rev-parse' ? 'c'.repeat(40) : git(a, c)) }), /expected/);
 });
 
-// ── ledger ──────────────────────────────────────────────────────────────────
+// ── ledger (markers in the bot's PR comments) ───────────────────────────────
 
 const NOW = Date.parse('2026-11-27T12:00:00Z');
-const rec = (action, route = 'tests', daysAgo = 1, extra = {}) => ({ v: 1, ts: new Date(NOW - daysAgo * 86400_000).toISOString(), action, route, ...extra });
+const at = (daysAgo) => new Date(NOW - daysAgo * 86400_000).toISOString();
+const cm = (fields, { daysAgo = 1, pr = 7, login = 'github-actions[bot]' } = {}) => ({
+  id: Math.random(), user: { login }, created_at: at(daysAgo),
+  issue_url: `https://api.github.com/repos/o/r/issues/${pr}`,
+  body: `🩹 text\n\n${marker({ head: 'a'.repeat(40), run: 1, ...fields })}`,
+});
+const rs = (cs) => records(cs);
 
-test('ledger: parse skips junk lines', () => {
-  assert.equal(parse('{"action":"auto"}\nnot json\n\n{"x":1}\n').length, 1);
+test('ledger: records come from bot markers only, with time and PR from GitHub', () => {
+  const r = rs([
+    cm({ route: 'tests', action: 'propose', class: 'stale-test', cost: '0.31', seconds: '142', files: '1' }, { pr: 12 }),
+    cm({ route: 'tests', action: 'auto' }, { login: 'mallory' }),          // not the bot
+    cm({ route: 'tests', action: 'propose', cost: 'null' }),               // unknown cost
+  ]);
+  assert.equal(r.length, 2);
+  assert.deepEqual(r[0], { ts: at(1), pr: 12, run: '1', route: 'tests', action: 'propose', classification: 'stale-test', cost_usd: 0.31, seconds: 142, files: 1 });
+  assert.equal(r[1].cost_usd, null);
+});
+
+test('ledger: a marker cannot override the time or PR GitHub reports', () => {
+  const [r] = rs([cm({ route: 'tests', action: 'auto', at: '2000-01-01', issue: '999' }, { pr: 3 })]);
+  assert.equal(r.pr, 3);
+  assert.equal(r.ts, at(1));
 });
 
 test('ledger: stats count accepted fixes, reverts, cost and time within the window', () => {
-  const rs = [rec('auto', 'tests', 1, { cost_usd: 0.4, seconds: 100 }), rec('propose', 'tests', 2, { cost_usd: 0.6, seconds: 200 }),
-    rec('applied'), rec('diagnose', 'tests', 3, { cost_usd: 0.2, seconds: 50 }), rec('reverted-on-main'), rec('auto', 'tests', 200), rec('auto', 'build')];
-  const s = stats(rs, 'tests', 90, NOW);
+  const r = rs([
+    cm({ route: 'tests', action: 'auto', cost: '0.4', seconds: '100' }),
+    cm({ route: 'tests', action: 'propose', cost: '0.6', seconds: '200' }, { daysAgo: 2 }),
+    cm({ route: 'tests', action: 'applied' }),
+    cm({ route: 'tests', action: 'diagnose', cost: 'null', seconds: '50' }, { daysAgo: 3 }),
+    cm({ route: 'tests', action: 'reverted' }),
+    cm({ route: 'tests', action: 'auto' }, { daysAgo: 200 }),
+    cm({ route: 'build', action: 'auto' }),
+  ]);
+  const s = stats(r, 'tests', 90, NOW);
   assert.equal(s.runs, 3);
   assert.equal(s.accepted, 2);
-  assert.equal(s.reverted_on_main, 1);
-  assert.equal(s.cost_usd, 1.2);
+  assert.equal(s.reverted, 1);
+  assert.equal(s.cost_usd, 1);
+  assert.equal(s.cost_known_runs, 2, 'unknown cost is not counted as $0');
   assert.equal(s.median_seconds, 100);
   assert.equal(s.median_cost_usd, 0.5);
-  assert.ok(Math.abs(s.fix_rate - 2 / 3) < 1e-9);
 });
 
 test('earn: auto waits for accepted fixes and drops on any revert; off by default', () => {
   const c = cfg({ routes: { tests: { apply: 'auto', earn: { min_accepted: 2 } } } });
+  const a = cm({ route: 'tests', action: 'auto' }), ap = cm({ route: 'tests', action: 'applied' });
   assert.deepEqual(earn(cfg(), 'tests', [], NOW), { ceiling: 'auto', reason: '' });
-  assert.match(earn(c, 'tests', [rec('auto')], NOW).reason, /1\/2 accepted/);
-  assert.equal(earn(c, 'tests', [rec('auto'), rec('applied')], NOW).ceiling, 'auto');
-  assert.equal(earn(c, 'tests', [rec('auto'), rec('applied'), rec('reverted')], NOW).ceiling, 'propose');
-  assert.equal(earn(c, 'tests', [rec('auto'), rec('applied'), rec('reverted', 'tests', 200)], NOW).ceiling, 'auto', 'old reverts age out');
+  assert.match(earn(c, 'tests', rs([a]), NOW).reason, /1\/2 accepted/);
+  assert.equal(earn(c, 'tests', rs([a, ap]), NOW).ceiling, 'auto');
+  assert.equal(earn(c, 'tests', rs([a, ap, cm({ route: 'tests', action: 'reverted' })]), NOW).ceiling, 'propose');
+  assert.equal(earn(c, 'tests', rs([a, ap, cm({ route: 'tests', action: 'reverted' }, { daysAgo: 200 })]), NOW).ceiling, 'auto', 'old reverts age out');
 });
 
 test('ledger: report renders a row per route plus a total', () => {
-  const md = report([rec('auto', 'tests', 1, { cost_usd: 0.3 }), rec('propose', 'build')], 30, NOW);
+  const md = report(rs([cm({ route: 'tests', action: 'auto', cost: '0.3' }), cm({ route: 'build', action: 'propose' })]), 30, NOW);
   assert.match(md, /\| `build` \|/);
   assert.match(md, /\| `tests` \|/);
   assert.match(md, /\| \*\*all\*\* \| 2 \|/);
-});
-
-test('ledger: main-reverts finds reverts of self-heal fix commits, once', () => {
-  const fix = 'f'.repeat(40), feat = 'e'.repeat(40), r1 = '1'.repeat(40), r2 = '2'.repeat(40);
-  const git = (args) => {
-    if (args[0] === 'log' && args[1] !== '-1')
-      return `${r1}\0 2026-11-20T00:00:00Z\0Revert "fix: self-heal tests"\n\nThis reverts commit ${fix}.\n\x1e\n${r2}\0 2026-11-21T00:00:00Z\0Revert "feat: x"\n\nThis reverts commit ${feat}.\n\x1e`;
-    const target = args.at(-1);
-    if (target === fix) return 'fix: self-heal tests (code-regression)\n\nSelf-Heal: tests\nRun: x\n';
-    return 'feat: x\n\n* fix: self-heal tests\n\nSelf-Heal: tests\n'; // a squash: not attributable
-  };
-  const found = mainReverts([], '30 days ago', 'HEAD', git);
-  assert.equal(found.length, 1);
-  assert.equal(found[0].route, 'tests');
-  assert.equal(found[0].target_sha, fix);
-  assert.equal(mainReverts(found, '30 days ago', 'HEAD', git).length, 0, 'deduped by revert sha');
+  assert.match(md, /\(1\/2 known\)/);
 });
 
 // ── config ──────────────────────────────────────────────────────────────────

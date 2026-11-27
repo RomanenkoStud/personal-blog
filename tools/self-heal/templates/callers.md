@@ -19,10 +19,9 @@ One job covers every CI job that has a route in config (`routes.<name>.jobs`):
 `self-heal.yml` runs two jobs: `heal` asks only for read permissions, `publish` for the writes
 above, so the caller must grant both sets (as shown).
 
-## Weekly ledger report
-Copy `.github/workflows/self-heal-ledger-report.yml` (schedule + manual) to record reverts after
-merge and refresh `SUMMARY.md` on the `self-heal-ledger` branch. Protect that branch so only the
-self-heal App can push to it.
+## Weekly outcome report
+Copy `.github/workflows/self-heal-ledger-report.yml` (schedule + manual). It reads the self-heal
+markers in PR comments and posts a per-route table to the run summary. Read-only.
 
 ## `/heal apply | reject | revert` (comment commands)
 Copy `.github/workflows/self-heal-commands.yml` as is: it runs on `issue_comment` (always from

@@ -59,7 +59,9 @@ export function parseMarkers(comments, botLogin = 'github-actions[bot]') {
       // The workflow appends the marker AFTER any agent-written text, so only the last one counts.
       const m = [...(c.body ?? '').matchAll(re)].at(-1);
       if (!m) return null;
-      return { id: c.id, ...Object.fromEntries(m[1].split(/\s+/).map((kv) => kv.split('='))) };
+      const issue = Number(/\/issues\/(\d+)$/.exec(c.issue_url ?? '')?.[1]) || null;
+      // Fields come from the marker; `at` and `issue` from GitHub, so a marker can't override them.
+      return { id: c.id, ...Object.fromEntries(m[1].split(/\s+/).map((kv) => kv.split('='))), at: c.created_at ?? null, issue };
     })
     .filter(Boolean);
 }

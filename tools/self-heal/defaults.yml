@@ -148,10 +148,10 @@ route_defaults:
     min_accepted: 0
     window_days: 90
 
-# Cross-PR outcome ledger: JSON lines on a branch only the trusted jobs write.
+# Outcome ledger: the hidden markers in the bot's PR comments (route, class, agent cost, seconds,
+# files; plus applied / rejected / reverted from /heal commands). Read back by bin/ledger.mjs for
+# earned autonomy and the weekly report (workflows/self-heal-ledger.yml). Nothing else is stored.
 ledger:
-  enabled: true
-  branch: self-heal-ledger
   report_window_days: 30
 
 routes:

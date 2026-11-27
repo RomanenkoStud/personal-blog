@@ -1,9 +1,7 @@
-# Reusable: maintain the self-heal outcome ledger (branch `ledger.branch`, default self-heal-ledger).
-#   - records self-heal fix commits that were reverted after merge (`reverted-on-main`): the
-#     revert rate, the number nobody else publishes
-#   - regenerates SUMMARY.md on the ledger branch and the run's step summary
-# Runs no PR code and no agent; the ledger is written only by this job, `publish` in
-# self-heal.yml, and the /heal command job.
+# Reusable: report self-heal outcomes. The ledger is the hidden markers in the bot's PR comments
+# (bin/ledger.mjs): this job reads them back and writes a per-route table to the run summary —
+# fix rate, auto / proposed / applied / rejected / reverted, median time, cost per fix.
+# Read-only: no PR code, no agent, nothing written.
 name: self-heal-ledger
 
 on:
@@ -15,53 +13,49 @@ on:
       kit_path:
         type: string
         default: tools/self-heal
-      lookback:
-        description: How far back to scan the default branch for reverts (git --since)
+      days:
+        description: Report window in days (default from ledger.report_window_days)
         type: string
-        default: 30 days ago
+        default: ''
 
 jobs:
-  ledger:
+  report:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      contents: write
+      contents: read
+      issues: read
+      pull-requests: read
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
       KIT: ${{ github.workspace }}/${{ inputs.kit_path }}
-      GIT_CONFIG_GLOBAL: /dev/null
-      GIT_CONFIG_NOSYSTEM: '1'
     steps:
-      - name: Checkout default branch (full history)
+      - name: Checkout policy (default branch)
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event.repository.default_branch }}
-          fetch-depth: 0
+          sparse-checkout: |
+            ${{ inputs.kit_path }}
+            ${{ inputs.policy_dir }}
           persist-credentials: false
 
-      - name: Push token
-        id: app
-        if: vars.SELF_HEAL_APP_ID != ''
-        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
-        with:
-          app-id: ${{ vars.SELF_HEAL_APP_ID }}
-          private-key: ${{ secrets.SELF_HEAL_APP_PRIVATE_KEY }}
-
-      - name: Update ledger
+      - name: Report
         env:
-          PUSH_TOKEN: ${{ steps.app.outputs.token || github.token }}
-          LOOKBACK: ${{ inputs.lookback }}
+          DAYS: ${{ inputs.days }}
         run: |
           mkdir -p .ledger
           node "$KIT/bin/load-config.mjs" "$KIT/defaults.yml" "${{ inputs.policy_dir }}/config.yml" > .ledger/config.json
-          [ "$(jq -r .ledger.enabled .ledger/config.json)" = true ] || { echo "::notice::ledger disabled"; exit 0; }
-          branch=$(jq -r .ledger.branch .ledger/config.json)
-          window=$(jq -r .ledger.report_window_days .ledger/config.json)
-          gh api -H "Accept: application/vnd.github.raw" "repos/$REPO/contents/ledger.jsonl?ref=$branch" > .ledger/ledger.jsonl 2>/dev/null || : > .ledger/ledger.jsonl
-          node "$KIT/bin/ledger.mjs" main-reverts .ledger/ledger.jsonl "$LOOKBACK" HEAD > .ledger/new.jsonl
-          echo "new reverted-on-main records: $(wc -l < .ledger/new.jsonl)"
-          cat .ledger/ledger.jsonl .ledger/new.jsonl > .ledger/all.jsonl
-          node "$KIT/bin/ledger.mjs" report .ledger/all.jsonl "$window" > .ledger/SUMMARY.md
-          cat .ledger/SUMMARY.md >> "$GITHUB_STEP_SUMMARY"
-          bash "$KIT/bin/ledger-push.sh" "$REPO" "$branch" .ledger/new.jsonl .ledger/SUMMARY.md
+          days=${DAYS:-$(jq -r .ledger.report_window_days .ledger/config.json)}
+          since=$(date -u -d "-$days days" +%Y-%m-%dT%H:%M:%SZ)
+          gh api "repos/$REPO/issues/comments?since=$since&per_page=100" --paginate --slurp > .ledger/comments.json
+          node "$KIT/bin/ledger.mjs" records .ledger/comments.json > .ledger/records.jsonl
+          echo "records: $(wc -l < .ledger/records.jsonl)"
+          node "$KIT/bin/ledger.mjs" report .ledger/comments.json "$days" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload records
+        uses: actions/upload-artifact@v4
+        with:
+          name: self-heal-outcomes
+          retention-days: 90
+          path: .ledger/records.jsonl
