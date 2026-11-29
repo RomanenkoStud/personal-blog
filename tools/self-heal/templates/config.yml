@@ -5,7 +5,7 @@ agent:
   context_files:
     - .github/self-heal/context.md
   # model: sonnet
-  # plugins / method_skills: swap the borrowed debugging strategy here.
+  # skill_sources (pinned commit) / method_skills: swap the borrowed debugging strategy here.
 
 runtime:
   node: "22"            # "" to skip actions/setup-node

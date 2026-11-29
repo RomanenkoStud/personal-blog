@@ -12,7 +12,8 @@
 #     pull_request run for the current head; the head must not have moved; the guard
 #     re-checks the patch with the default branch's policy before commit
 #   - revert: a plain `git revert` of a commit carrying the Self-Heal trailer
-# Every outcome is posted with a marker, so applied/rejected/reverted counts are a ledger.
+# Every outcome is posted with a marker, so applied/rejected/reverted are part of the outcome ledger
+# (tools/self-heal/bin/ledger.mjs reads the markers back).
 name: self-heal-command
 
 on:
@@ -147,6 +148,9 @@ jobs:
           [ "$used" -lt "$max" ] || refuse "$used fix commit(s) already on this branch (max_attempts)."
           git apply --index .heal/proposal/fix.patch || refuse "the patch no longer applies"
           git reset -q   # guard inspects the working tree, as in the healing run
+          # The triage class recorded with the proposal bounds the patch (none for autofix proposals).
+          export SELF_HEAL_CLASS=$(jq -r 'if (.autofixed // false) then "" else "x" end' .heal/proposal/signals.json 2>/dev/null)
+          [ "$SELF_HEAL_CLASS" = x ] && SELF_HEAL_CLASS=$(jq -r '.classification // ""' .heal/proposal/triage.json 2>/dev/null)
           node "$KIT/bin/guard.mjs" "$ROUTE" .heal/config.json > .heal/changed.txt || refuse "the guard rejected the patch"
           tr '\n' '\0' < .heal/changed.txt | xargs -0 git add -A --
           { cat .heal/proposal/commit-msg; echo "Applied-By: @$ACTOR"; } > .heal/commit-msg

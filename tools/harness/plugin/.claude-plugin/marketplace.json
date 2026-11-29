@@ -1,0 +1,12 @@
+{
+  "name": "harness-kit",
+  "description": "HARNESS: agents do the work, gates check it, a human decides.",
+  "owner": { "name": "Pavlo Romanenko" },
+  "plugins": [
+    {
+      "name": "harness",
+      "source": "./harness",
+      "description": "Ticket-to-draft-PR workflow: worker agents, LLM-judged gates decided by script, PreToolUse hooks that enforce stages."
+    }
+  ]
+}

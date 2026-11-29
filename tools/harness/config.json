@@ -1,0 +1,18 @@
+{
+  "$comment": "HARNESS repo overlay. Commands run inside the run worktree by `runctl checks`; the verify gate requires all of them green at the worktree HEAD.",
+  "worktree_root": "../{repo}.harness",
+  "remote": "origin",
+  "protected_branches": ["main", "release/*"],
+  "checks": [
+    { "name": "lint", "cmd": "npm run --if-present lint" },
+    { "name": "typecheck", "cmd": "npm run typecheck" },
+    { "name": "tests", "cmd": "npx vitest run --reporter=default --reporter=json --outputFile.json=.harness-vitest.json", "test_report": ".harness-vitest.json" },
+    { "name": "kit-tests", "cmd": "node --test tools/*/test/*.test.mjs" },
+    { "name": "build", "cmd": "npm run build" }
+  ],
+  "guard": {
+    "test_file_patterns": ["\\.(test|spec)\\.[cm]?[jt]sx?$", "(^|/)(__)?tests?(__)?/"],
+    "protected_paths": ["^\\.github/", "^\\.claude/", "^tools/self-heal/", "^tools/harness/", "(^|/)package-lock\\.json$", "^node_modules$"],
+    "forbidden_patterns": ["\\b(it|test|describe)\\.(skip|only|todo)\\b", "\\bx(it|describe|test)\\(", "@ts-(ignore|nocheck|expect-error)", "eslint-disable"]
+  }
+}

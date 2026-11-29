@@ -171,7 +171,7 @@ test('policy: drafts and diagnose-only paths cap the outcome', () => {
 test('decide: PR ceiling lowers auto and propose, never raises', () => {
   const a = decide(auto, 'tests', { result: good, verdict: approve, ...ok, ceiling: 'propose' });
   assert.equal(a.action, 'propose');
-  assert.match(a.reasons.join(), /caps this at propose/);
+  assert.match(a.reasons.join(), /capped at propose/);
   assert.equal(decide(cfg(), 'build', { result: good, verdict: approve, ...ok, ceiling: 'diagnose' }).action, 'diagnose');
   assert.equal(decide(cfg(), 'build', { result: good, verdict: approve, ...ok, ceiling: 'auto' }).action, 'propose');
 });

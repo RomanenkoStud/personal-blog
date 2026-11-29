@@ -3,7 +3,7 @@
 #   - objects merge recursively, scalars and most arrays are REPLACED by the overlay
 #   - "safety floor" arrays are APPENDED (an overlay can add guardrails, never remove them):
 #       guard.protected_paths, guard.forbidden_patterns, guard.test_file_patterns, heal.protected_branches,
-#       migrations.protected_paths
+#       migrations.protected_paths, sandbox.allowed_endpoints
 #   - every entry under `routes` is merged over `route_defaults`, so an overlay can add a
 #     new route (e.g. lint) with only the keys that differ.
 version: 2
@@ -11,15 +11,28 @@ version: 2
 agent:
   model: sonnet
   max_turns: 30
-  # Borrowed strategy: community-maintained skill packs, installed per run.
-  # Swap or add packs here; no workflow edits needed. Plugin ids are <plugin>@<marketplace>.
-  marketplaces:
-    - https://github.com/anthropics/claude-plugins-official.git
-  plugins:
-    - mattpocock-skills@claude-plugins-official
+  # Borrowed strategy: community skills, fetched at a PINNED commit, and only the skills listed
+  # (bin/skills.mjs). An agent never sees the rest of a pack, or anything that changed upstream.
+  # `ref` must be a full commit SHA; skills are invoked as <plugin>:<directory name>.
+  skill_sources:
+    - repo: mattpocock/skills
+      ref: 49dd158d1076134a641b33efb035946536778336   # v1.3.1
+      plugin: mattpocock-skills
+      skills: [skills/engineering/diagnosing-bugs]
+  # Unpinned marketplace plugins (installed at whatever version is current). Prefer skill_sources.
+  marketplaces: []
+  plugins: []
   # Skills the healer must load before working (namespaced <plugin>:<skill>).
   method_skills:
     - mattpocock-skills:diagnosing-bugs
+  # Triage: a read-only agent classifies the failure first. Its class picks what follows:
+  # code-regression → a fixer that may edit code but not tests; stale-test → a fixer that may
+  # edit tests only; environment / flaky / unknown → no fixer at all, triage's diagnosis is posted.
+  triage:
+    model: sonnet
+    max_turns: 12
+  hooks:
+    max_repeats: 3    # the same Bash command this many times in a row with no edit between: blocked
   # Repo-specific knowledge files the agents read first. Repo-relative paths that must live
   # under the policy dir (.github/self-heal/) — they are read from the trusted default branch.
   context_files: []
@@ -38,6 +51,33 @@ agent:
     - Bash(git show:*)
     - Bash(git status:*)
     - Bash(ls:*)
+
+# Network and secrets for the healing job, which runs PR code and agents.
+sandbox:
+  # Outbound network (step-security/harden-runner, started before any PR code runs):
+  #   block — only allowed_endpoints are reachable; audit — record only; off — no firewall.
+  egress: audit
+  # Endpoints the kit itself needs. An overlay's list is appended.
+  allowed_endpoints:
+    - github.com:443
+    - api.github.com:443
+    - codeload.github.com:443
+    - objects.githubusercontent.com:443
+    - raw.githubusercontent.com:443
+    - release-assets.githubusercontent.com:443
+    - '*.actions.githubusercontent.com:443'
+    - '*.blob.core.windows.net:443'
+    - api.anthropic.com:443
+    - claude.ai:443
+    - downloads.claude.ai:443
+    - storage.googleapis.com:443
+    - bun.sh:443
+    - registry.npmjs.org:443
+    - nodejs.org:443
+  # Strip Anthropic, cloud and GitHub Actions secrets from the environment of every command an
+  # agent runs (claude-code-action's CLAUDE_CODE_SUBPROCESS_ENV_SCRUB, with PID-namespace
+  # isolation via bubblewrap), so PR code started by an agent can't read the agent's token.
+  scrub_env: true
 
 runtime:
   node: ""            # e.g. "22" → actions/setup-node
@@ -101,6 +141,18 @@ route_defaults:
     enabled: true     # independent read-only judge; auto-apply is impossible without it
     model: sonnet
     max_turns: 15
+  # Earned autonomy (bin/ledger.mjs): with min_accepted > 0, `apply: auto` only auto-applies once
+  # this route has that many accepted fixes (auto + /heal apply) and no revert in the window.
+  # It can only lower the outcome (auto → propose); 0 = off.
+  earn:
+    min_accepted: 0
+    window_days: 90
+
+# Outcome ledger: the hidden markers in the bot's PR comments (route, class, agent cost, seconds,
+# files; plus applied / rejected / reverted from /heal commands). Read back by bin/ledger.mjs for
+# earned autonomy and the weekly report (workflows/self-heal-ledger.yml). Nothing else is stored.
+ledger:
+  report_window_days: 30
 
 routes:
   tests:

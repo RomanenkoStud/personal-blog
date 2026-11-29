@@ -17,6 +17,8 @@ copy "$src_root/.github/workflows/self-heal.yml"            "$dst/.github/workfl
 copy "$src_root/.github/workflows/self-heal-command.yml"    "$dst/.github/workflows/self-heal-command.yml"
 copy "$src_root/.github/workflows/self-heal-commands.yml"   "$dst/.github/workflows/self-heal-commands.yml"
 copy "$src_root/.github/workflows/self-heal-migrations.yml" "$dst/.github/workflows/self-heal-migrations.yml"
+copy "$src_root/.github/workflows/self-heal-ledger.yml"     "$dst/.github/workflows/self-heal-ledger.yml"
+copy "$src_root/.github/workflows/self-heal-ledger-report.yml" "$dst/.github/workflows/self-heal-ledger-report.yml"
 copy "$src_kit/templates/config.yml"                        "$dst/.github/self-heal/config.yml"
 copy "$src_kit/templates/context.md"                        "$dst/.github/self-heal/context.md"
 grep -qxF '.heal/' "$dst/.gitignore" 2>/dev/null || { echo '.heal/' >> "$dst/.gitignore"; echo "update .gitignore (.heal/)"; }

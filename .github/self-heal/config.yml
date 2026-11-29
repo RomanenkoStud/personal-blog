@@ -5,9 +5,16 @@ agent:
   context_files:
     - .github/self-heal/context.md
   allowed_bots: "romanenko-ci-doctor[bot]"   # the self-heal GitHub App (its pushes re-trigger CI)
-  # Strategy swap example (no workflow edits):
-  #   plugins: [superpowers@claude-plugins-official]
+  # Strategy swap example (no workflow edits): pin a commit, list only the skills the healer needs.
+  #   skill_sources:
+  #     - { repo: obra/superpowers, ref: <40-char commit sha>, plugin: superpowers,
+  #         skills: [skills/systematic-debugging, skills/verification-before-completion] }
   #   method_skills: [superpowers:systematic-debugging, superpowers:verification-before-completion]
+
+sandbox:
+  # audit until one real run's harden-runner report confirms the allowlist; then `block`
+  # (only the kit's endpoints in tools/self-heal/defaults.yml, plus any added here, are reachable).
+  egress: audit
 
 runtime:
   node: "22"
@@ -23,7 +30,19 @@ guard:
     - '(^|/)tsconfig[^/]*\.json$'      # typecheck scope is a human decision
     - '(^|/)vitest\.config\.[cm]?[jt]s$'
 
+heal:
+  priority: [lint, tests, build]   # cheap deterministic lint fixes land first; CI re-runs for the rest
+
 routes:
+  lint:
+    # Deterministic only: eslint --fix runs, no agent. Whatever autofix can't fix is diagnosed.
+    jobs: [lint]
+    skill: ""
+    commands:
+      - npm run lint
+    autofix:
+      - npm run lint:fix
+    autofix_apply: auto
   tests:
     commands:               # exactly what the unit-tests CI job runs
       - npm run test
@@ -34,9 +53,13 @@ routes:
       - Bash(npx vitest:*)
       - Bash(node --test:*)
       - Bash(npm run typecheck:*)
-      - Bash(npx tsc:*)
+      - Bash(npx astro check:*)
+      - Bash(npx wrangler types:*)
     # A real regression with a confident fixer AND judge is committed; anything else is proposed.
     apply: auto
+    # Earned autonomy (off here, so the demo PRs show the configured outcome). With e.g.
+    # `earn: { min_accepted: 5 }`, auto-apply waits for 5 accepted fixes and no revert in 90 days.
+    # earn: { min_accepted: 5 }
   build:
     commands:
       - npm run build

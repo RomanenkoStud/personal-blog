@@ -6,7 +6,9 @@
 //   heal.mjs route  <config.json>                        (env NEEDS = toJSON(needs))
 //   heal.mjs budget <config.json> <route> <head-sha> <commit-messages.txt> <comments.json>
 //   heal.mjs policy <config.json>                        (env PR_INFO = {draft, headRef, files})
-//   heal.mjs decide <config.json> <route> <heal-dir>      (env GUARD_OK, REVIEW_UNTAMPERED, CEILING, AUTOFIXED)
+//   heal.mjs triage <config.json> <route> <triage.json>  (validate the triage agent's class → fixer scope)
+//   heal.mjs decide <config.json> <route> <heal-dir>      (env GUARD_OK, REVIEW_UNTAMPERED, CEILING, CEILING_REASONS,
+//                                                          AUTOFIXED, FIXER_FAILED, TRIAGE_FILE)
 //   heal.mjs proposal <config.json> <comments.json> [run] (for /heal apply|reject)
 //   heal.mjs ledger <config.json> <comments.json>         (feedback counts per route)
 //
@@ -16,6 +18,9 @@ import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 
 export const MARKER = 'self-heal:run';
 export const FIXABLE = ['code-regression', 'stale-test'];
+export const CLASSES = [...FIXABLE, 'environment', 'flaky', 'unknown'];
+// stale-test is a test-suite notion: a build has no expectations to update.
+const ROUTE_CLASSES = { build: ['code-regression', 'environment', 'flaky', 'unknown'] };
 export const RUN_ACTIONS = ['auto', 'propose', 'diagnose', 'no-repro'];
 const RANK = { low: 1, medium: 2, high: 3 };
 
@@ -54,7 +59,9 @@ export function parseMarkers(comments, botLogin = 'github-actions[bot]') {
       // The workflow appends the marker AFTER any agent-written text, so only the last one counts.
       const m = [...(c.body ?? '').matchAll(re)].at(-1);
       if (!m) return null;
-      return { id: c.id, ...Object.fromEntries(m[1].split(/\s+/).map((kv) => kv.split('='))) };
+      const issue = Number(/\/issues\/(\d+)$/.exec(c.issue_url ?? '')?.[1]) || null;
+      // Fields come from the marker; `at` and `issue` from GitHub, so a marker can't override them.
+      return { id: c.id, ...Object.fromEntries(m[1].split(/\s+/).map((kv) => kv.split('='))), at: c.created_at ?? null, issue };
     })
     .filter(Boolean);
 }
@@ -113,17 +120,31 @@ export function policy(cfg, { draft = false, headRef = '', files = [] } = {}) {
 }
 
 /**
+ * Validate the triage agent's output. Its class only ever narrows what follows: a fixable class
+ * picks the fixer and its edit scope; anything else (or anything malformed) means no fixer runs.
+ */
+export function triage(cfg, routeName, t) {
+  const allowed = ROUTE_CLASSES[routeName] ?? CLASSES;
+  const cls = t?.classification;
+  if (!cls) return { fixable: false, classification: 'unknown', reason: 'triage produced no classification' };
+  if (!allowed.includes(cls)) return { fixable: false, classification: 'unknown', reason: `triage class '${String(cls).replace(/[^a-z0-9-]/gi, '').slice(0, 40)}' is not valid for ${routeName}` };
+  if (!FIXABLE.includes(cls)) return { fixable: false, classification: cls, reason: `triage: ${cls}, diagnose only` };
+  return { fixable: true, classification: cls, reason: '' };
+}
+
+/**
  * What happens to the fix: auto (commit), propose (comment + /heal apply) or diagnose.
  * Config and PR policy set the ceiling; the agents' outputs can only lower it.
  * `autofix: true` means the route's deterministic autofix commands made it green, no agent.
  */
-export function decide(cfg, routeName, { result, verdict, guardOk, reviewUntampered, ceiling = 'auto', autofix = false, fixerFailed = false }) {
+export function decide(cfg, routeName, { result, verdict, guardOk, reviewUntampered, ceiling = 'auto', ceilingReasons = [], autofix = false, fixerFailed = false, triaged = null }) {
   const r = cfg.routes[routeName];
-  // ceiling may be a list ("auto,propose"): PR policy and budget each set one; the lowest wins.
+  // ceiling may be a list ("auto,propose,auto"): PR policy, budget and earned autonomy each set one; the lowest wins.
   ceiling = String(ceiling).split(',').filter((c) => ACTIONS.includes(c)).reduce(lower, 'auto');
+  const why = ceilingReasons.filter(Boolean);
   const cap = (d) => {
     const action = lower(d.action, ceiling);
-    return action === d.action ? d : { action, reasons: [...d.reasons, `PR policy caps this at ${ceiling}`] };
+    return action === d.action ? d : { action, reasons: [...d.reasons, `capped at ${ceiling}${why.length ? `: ${why.join('; ')}` : ''}`] };
   };
   if (autofix) {
     if (!guardOk) return { action: 'diagnose', reasons: ['autofix output failed the guard or re-verification'] };
@@ -131,6 +152,13 @@ export function decide(cfg, routeName, { result, verdict, guardOk, reviewUntampe
     return cap({ action: r.autofix_apply, reasons: [`deterministic autofix (autofix_apply: ${r.autofix_apply})`] });
   }
   const reasons = [];
+  // Triage ran (agent routes): its class bounds everything after it.
+  if (triaged) {
+    const t = triage(cfg, routeName, triaged);
+    if (!t.fixable) return { action: 'diagnose', reasons: [t.reason] };
+    if (result?.fixed === true && result.classification !== t.classification)
+      return { action: 'diagnose', reasons: [`fixer disagreed with triage (${t.classification} → ${result.classification ?? 'none'})`] };
+  }
   if (!result) {
     const why = !r.skill ? 'route has no agent and autofix did not help'
       : fixerFailed ? 'the fixer agent failed to start or crashed — see the run log'
@@ -198,9 +226,14 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   } else if (cmd === 'policy') {
     const pr = JSON.parse(process.env.PR_INFO || '{}');
     process.stdout.write(JSON.stringify(policy(cfg, pr)));
+  } else if (cmd === 'triage') {
+    const [routeName, file] = rest;
+    out(triage(cfg, routeName, readJson(file)));
   } else if (cmd === 'decide') {
     const [routeName, dir] = rest;
     const d = decide(cfg, routeName, {
+      triaged: process.env.TRIAGE_FILE ? readJson(process.env.TRIAGE_FILE) ?? {} : null,
+      ceilingReasons: (process.env.CEILING_REASONS || '').split('\n'),
       result: readJson(`${dir}/result.json`),
       verdict: readJson(`${dir}/verdict.json`),
       guardOk: process.env.GUARD_OK === 'true',
