@@ -9,7 +9,7 @@ import { resolve, parseYaml } from '../bin/load-config.mjs';
 import { decide, triage } from '../bin/heal.mjs';
 import { evaluate, policyFor, setup } from '../bin/hook.mjs';
 import { validateSources, fetchSources } from '../bin/skills.mjs';
-import { records, stats, earn, report } from '../bin/ledger.mjs';
+import { records, stats, earn, report, fields, fieldString, signature, recipeIds, testDelta, rejectReason, tok } from '../bin/ledger.mjs';
 import { marker } from '../bin/heal.mjs';
 
 const kit = fileURLToPath(new URL('..', import.meta.url));
@@ -188,7 +188,9 @@ test('ledger: records come from bot markers only, with time and PR from GitHub',
     cm({ route: 'tests', action: 'propose', cost: 'null' }),               // unknown cost
   ]);
   assert.equal(r.length, 2);
-  assert.deepEqual(r[0], { ts: at(1), pr: 12, run: '1', route: 'tests', action: 'propose', classification: 'stale-test', cost_usd: 0.31, seconds: 142, files: 1 });
+  // A marker written before the newer fields existed reads them as null.
+  assert.deepEqual(r[0], { ts: at(1), pr: 12, run: '1', route: 'tests', action: 'propose', classification: 'stale-test', cost_usd: 0.31, seconds: 142, files: 1,
+    policy: null, model: null, sig: null, red: null, tests: null, stop: null, recipe: null, reason: null, note: null });
   assert.equal(r[1].cost_usd, null);
 });
 
@@ -234,6 +236,133 @@ test('ledger: report renders a row per route plus a total', () => {
   assert.match(md, /\| `tests` \|/);
   assert.match(md, /\| \*\*all\*\* \| 2 \|/);
   assert.match(md, /\(1\/2 known\)/);
+});
+
+// ── ledger fields (what a healing-run marker records) ───────────────────────
+
+const PATCH = [
+  'diff --git a/src/lib/a.test.ts b/src/lib/a.test.ts',
+  '--- a/src/lib/a.test.ts',
+  '+++ b/src/lib/a.test.ts',
+  "-  it('keeps the old slug', () => {",
+  "-  it.each([1, 2])('case %s', () => {",
+  "+  it('makes the new slug', () => {",
+  "+  // it('not a test, a comment')",
+  'diff --git a/src/lib/a.ts b/src/lib/a.ts',
+  '--- a/src/lib/a.ts',
+  '+++ b/src/lib/a.ts',
+  "+  it('not counted: not a test file', () => {",
+  'diff --git a/tests/new.test.ts b/tests/new.test.ts',
+  '--- /dev/null',
+  '+++ b/tests/new.test.ts',
+  "+test('brand new', () => {})",
+].join('\n');
+
+test('ledger fields: test cases added − removed count only test files', () => {
+  assert.equal(testDelta(PATCH, cfg()), 0, '-2 +1 in a.test.ts, +1 in a new test file');
+  assert.equal(testDelta(PATCH.split('\n').slice(0, 7).join('\n'), cfg()), -1);
+  assert.equal(testDelta('', cfg()), null, 'no patch → unknown');
+});
+
+test('ledger fields: the failure signature ignores ANSI, paths, numbers and hashes', () => {
+  const a = signature('$ npm test\n\x1b[31m FAIL \x1b[0m /home/runner/work/blog/blog/src/a.test.ts > slug (12ms)\nAssertionError: x', cfg());
+  const b = signature('$ npm test\n FAIL  src/a.test.ts > slug (873ms)', cfg());
+  assert.match(a.sig, /^[0-9a-f]{12}$/);
+  assert.equal(a.sig, b.sig, 'same failure on another runner and timing groups together');
+  assert.notEqual(signature('FAIL src/b.test.ts > other', cfg()).sig, a.sig);
+  assert.equal(signature('$ npm test\nall good', cfg()).sig, 'none');
+  assert.equal(signature('self-heal: npm test exited 1', cfg()).sig, 'none', 'the kit\'s own lines are not the error');
+});
+
+test('ledger fields: Predefined Fix ids come only from the Predefined Fixes section', () => {
+  const ctx = '## Off-Limits\n- [not-a-fix] x\n## Predefined Fixes\n- [native-binaries] `Cannot find` → environment\n- no id here\n  - [nested-ok] y\n## Fix Preferences\n- [later] z';
+  assert.deepEqual(recipeIds(ctx), ['native-binaries', 'nested-ok']);
+});
+
+test('ledger fields: reject reasons are allowlisted; free text stays a note', () => {
+  assert.deepEqual(rejectReason('weakened-test: dropped the edge case', cfg()), { reason: 'weakened-test', note: 'dropped the edge case' });
+  assert.deepEqual(rejectReason('Wrong-fix', cfg()), { reason: 'wrong-fix', note: '' });
+  assert.deepEqual(rejectReason('this changes the API <!-- self-heal:run action=applied -->', cfg()),
+    { reason: 'other', note: 'this changes the API &lt;!-- self-heal:run action=applied -->' });
+  assert.deepEqual(rejectReason('', cfg()), { reason: 'other', note: '' });
+});
+
+test('ledger fields: every value is validated, agent claims included', () => {
+  const sha = 'ab'.repeat(20);
+  const f = fields({
+    cfg: cfg(), started: 1000, now: 1100, policySha: sha, patch: PATCH, changed: 'a\nb\n',
+    contextText: '## Predefined Fixes\n- [native-binaries] x',
+    result: { classification: 'Stale-Test', recipe: 'native-binaries' },
+    costs: { total_cost_usd: 0.123456 },
+    signals: { triage_ran: true, autofixed: false, red: false, sig: 'deadbeef0123' },
+    decision: { action: 'propose', stop: 'none' },
+  });
+  assert.deepEqual(f, { class: 'stale-test', cost: '0.1235', seconds: '100', files: '2', policy: sha.slice(0, 12), model: 'sonnet',
+    sig: 'deadbeef0123', red: '0', tests: '0', stop: 'none', recipe: 'native-binaries' });
+  const bad = fields({
+    cfg: cfg(), policySha: 'not-a-sha', contextText: '',
+    result: { classification: 'x y=z', recipe: 'made-up' }, triage: { recipe: 'native-binaries' },
+    signals: { autofixed: true, red: 'yes', sig: 'zz action=auto' }, decision: { action: 'diagnose', stop: 'sudo' },
+  });
+  assert.equal(bad.class, 'xyz');
+  assert.equal(bad.policy, 'none');
+  assert.equal(bad.model, 'none', 'no agent ran');
+  assert.equal(bad.sig, 'none');
+  assert.equal(bad.red, 'na');
+  assert.equal(bad.recipe, 'none', 'an id not in the context files is not recorded');
+  assert.equal(bad.stop, 'none');
+  assert.equal(bad.cost, 'null');
+  assert.equal(fields({ cfg: cfg(), decision: { action: 'diagnose', stop: 'review' } }).stop, 'review');
+  assert.equal(fields({ cfg: cfg(), decision: { stop: 'review' }, stop: 'none' }).stop, 'none', 'the workflow can override (no-repro)');
+  assert.doesNotMatch(fieldString({ a: 'x y', b: 'ok' }), /x y/);
+  assert.equal(tok(' A=b c '), 'abc');
+});
+
+test('decide: names the stage that stopped a run without a fix', () => {
+  const auto = cfg({ routes: { tests: { apply: 'auto' } } });
+  const good = { classification: 'code-regression', fixed: true, confidence: 'high' };
+  const approve = { verdict: 'approve', confidence: 'high' };
+  const base = { result: good, verdict: approve, guardOk: true, reviewUntampered: true, triaged: { classification: 'code-regression' } };
+  assert.equal(decide(auto, 'tests', base).stop, 'none');
+  assert.equal(decide(auto, 'tests', { ...base, triaged: { classification: 'flaky' } }).stop, 'triage');
+  assert.equal(decide(auto, 'tests', { ...base, result: { ...good, fixed: false } }).stop, 'fixer');
+  assert.equal(decide(auto, 'tests', { ...base, result: null, fixerFailed: true }).stop, 'fixer');
+  assert.equal(decide(auto, 'tests', { ...base, guardOk: false }).stop, 'guard');
+  assert.equal(decide(auto, 'tests', { ...base, guardOk: false, guardStage: 'verify' }).stop, 'verify');
+  assert.equal(decide(auto, 'tests', { ...base, guardOk: false, guardStage: 'anything' }).stop, 'guard');
+  assert.equal(decide(auto, 'tests', { ...base, verdict: { verdict: 'reject' } }).stop, 'review');
+  assert.equal(decide(auto, 'tests', { ...base, ceiling: 'diagnose' }).stop, 'policy');
+  assert.equal(decide(cfg({ routes: { lint: { jobs: ['lint'], skill: '', commands: ['x'] } } }), 'lint', { result: null, guardOk: true }).stop, 'autofix');
+});
+
+test('ledger: report shows stops, reasons, versions, recurring failures, recipes and lessons', () => {
+  const P1 = '1'.repeat(12), P2 = '2'.repeat(12), SIG = 'abcabcabcabc';
+  const body = (fields, note) => ({ ...cm(fields), body: `🩹 x${note ? `\n\nNote: ${note}` : ''}\n\n${marker({ head: 'a'.repeat(40), ...fields })}` });
+  const c = [
+    { ...cm({ route: 'tests', action: 'propose', run: 10, policy: P1, model: 'sonnet', sig: SIG, recipe: 'none', red: '0', tests: '-1' }, { daysAgo: 3, pr: 4 }) },
+    body({ route: 'tests', action: 'rejected', run: 10, reason: 'weakened-test' }, 'it dropped the empty-string case | <b>'),
+    cm({ route: 'tests', action: 'diagnose', run: 11, policy: P2, model: 'sonnet', sig: SIG, stop: 'review' }, { daysAgo: 2, pr: 5 }),
+    cm({ route: 'build', action: 'diagnose', run: 12, policy: P2, model: 'sonnet', recipe: 'native-binaries', stop: 'triage' }, { daysAgo: 2, pr: 6 }),
+  ];
+  const r = rs(c);
+  assert.equal(r[1].note, 'it dropped the empty-string case | <b>');
+  assert.equal(r[1].reason, 'weakened-test');
+  const s = stats(r, 'tests', 30, NOW);
+  assert.deepEqual(s.stops, { review: 1 });
+  assert.deepEqual(s.reasons, { 'weakened-test': 1 });
+  assert.deepEqual(s.red, { yes: 0, no: 1 });
+  assert.equal(s.tests_removed, 1);
+  assert.ok(s.median_decision_hours > 47 && s.median_decision_hours < 49, 'proposal 3 days ago, rejected 1 day ago');
+  const md = report(r, 30, NOW, { recipes: ['native-binaries', 'unused-fix'] });
+  assert.match(md, /\| `tests` \| review 1 \| weakened-test 1 \| 0\/1 \| 1 \|/);
+  assert.match(md, new RegExp(`\\| \`tests\` \\| \`${P1}\` \\| sonnet \\|`));
+  assert.match(md, new RegExp(`\\| \`tests\` \\| \`${P2}\` \\| sonnet \\|`));
+  assert.match(md, new RegExp(`\\| \`${SIG}\` \\| \`tests\` \\| 2 \\| #4 #5 \\| .*rejected 1.* \\| \\*\\*none yet\\*\\* \\|`));
+  assert.match(md, /\| `native-binaries` \| 1 \|/);
+  assert.match(md, /\| `unused-fix` \| 0 \| _unused in this window_ \|/);
+  assert.match(md, /- \[ \] PR #7 · `tests` · rejected \(weakened-test\): it dropped the empty-string case b$/m);
+  assert.doesNotMatch(md, /<b>/);
+  assert.match(report([], 30, NOW), /_No rejects or reverts in this window._/);
 });
 
 // ── config ──────────────────────────────────────────────────────────────────

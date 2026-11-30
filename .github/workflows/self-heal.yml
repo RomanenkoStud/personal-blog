@@ -10,7 +10,7 @@
 #   publish  never runs PR code or an agent. On a fresh runner, with policy from the default
 #            branch, it re-checks PR policy, budget and earned autonomy, decides, re-applies
 #            the patch through the guard, and is the only job that comments or pushes. Its
-#            comment markers are the outcome ledger (route, class, cost, seconds, files).
+#            comment markers are the outcome ledger (bin/ledger.mjs lists the fields).
 #
 # Agents, each with one job and only its tools (a PreToolUse hook enforces the scope live):
 #   triage (read-only) → classifies; its class picks the fixer's edit scope, or no fixer
@@ -55,6 +55,7 @@ jobs:
       unmapped: ${{ steps.route.outputs.unmapped }}
       head: ${{ steps.route.outputs.head }}
       started: ${{ steps.start.outputs.at }}
+      policy: ${{ steps.cfg.outputs.policy }}
     env:
       PR: ${{ github.event.pull_request.number }}
       PR_TITLE: ${{ github.event.pull_request.title }}
@@ -95,6 +96,8 @@ jobs:
           # Context files are read from the policy checkout so a PR can't rewrite them.
           node "$KIT/bin/load-config.mjs" "$KIT/defaults.yml" ".self-heal-policy/${{ inputs.policy_dir }}/config.yml" > .heal/config.json
           echo "json=$(cat .heal/config.json)" >> "$GITHUB_OUTPUT"
+          # The policy commit this run used (kit, skills, config, context): the ledger's version field.
+          echo "policy=$(git -C .self-heal-policy rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           # Hook policies, settings, state and the audit log live outside the workspace.
           echo "HOOKS=$RUNNER_TEMP/self-heal-hooks" >> "$GITHUB_ENV"
 
@@ -216,6 +219,9 @@ jobs:
             exit 0
           fi
           git status --porcelain=v1 -z --untracked-files=all | tr '\0' '\n' | cut -c4- | tr '\n' '\0' > "$SELF_HEAL_BASELINE"
+          # Failure signature (normalised first error line, hashed) for the ledger: kept outside the
+          # workspace, where no agent can rewrite it.
+          node "$KIT/bin/ledger.mjs" signature .heal/config.json .heal/failure.log > "$HOOKS/signature.json" || echo '{}' > "$HOOKS/signature.json"
           jq -n --slurpfile c .heal/config.json --arg route "$ROUTE" \
             --arg pr "$PR" --arg title "$PR_TITLE" --arg base "$BASE_REF" --arg head "$HEAD_REF" '
             { route: $route, pr: ($pr|tonumber), title: $title, base: $base, head: $head,
@@ -357,9 +363,16 @@ jobs:
           # claude-code-action restores .claude/ from the base branch for untrusted PR heads; undo it.
           git checkout HEAD -- .claude 2>/dev/null || true
           git clean -fdq -- .claude 2>/dev/null || true
-          node "$KIT/bin/guard.mjs" "$ROUTE" .heal/config.json > .heal/changed.txt
+          rm -f "$HOOKS/guard-stage" "$HOOKS/redcheck.json"
+          # Which check failed is recorded for the ledger's `stop` field: the guard, or the re-run.
+          node "$KIT/bin/guard.mjs" "$ROUTE" .heal/config.json > .heal/changed.txt || { echo guard > "$HOOKS/guard-stage"; exit 1; }
           echo "changed:"; cat .heal/changed.txt
-          bash "$KIT/bin/run-commands.sh" .heal/config.json ".routes.$ROUTE" .heal/verify.log
+          bash "$KIT/bin/run-commands.sh" .heal/config.json ".routes.$ROUTE" .heal/verify.log || { echo verify > "$HOOKS/guard-stage"; exit 1; }
+          # Red on base (stale-test fixes): do the updated tests fail on the base code? Runs in a
+          # separate worktree, so the tree under repair is untouched. Informational only.
+          if [ "$SELF_HEAL_CLASS" = stale-test ] && [ "$(jq -r --arg r "$ROUTE" '.routes[$r].redcheck.enabled // false' .heal/config.json)" = true ]; then
+            bash "$KIT/bin/redcheck.sh" .heal/config.json "$ROUTE" "$BASE_REF" .heal/changed.txt "$HOOKS/redcheck.json" || true
+          fi
           { git diff; git ls-files -o --exclude-standard -z | xargs -0r sha256sum; } | sha256sum > "$FINGERPRINT"
           rm -f .heal/verdict.json   # only the judge may write a verdict, and only after this
 
@@ -426,10 +439,16 @@ jobs:
           fi
           # The trusted snapshot of triage, not whatever the fixer left in .heal/.
           if [ "$TRIAGE_RAN" = true ]; then cp "$HOOKS/triage.json" .heal/triage.json; else rm -f .heal/triage.json; fi
+          # Ledger inputs written by workflow steps (never by an agent), from outside the workspace.
+          for f in signature redcheck; do cp "$HOOKS/$f.json" ".heal/$f.json" 2>/dev/null || rm -f ".heal/$f.json"; done
+          GUARD_STAGE=$(cat "$HOOKS/guard-stage" 2>/dev/null | tr -cd 'a-z' || true)
+          RED=$(jq -r 'if .red == true then "true" elif .red == false then "false" else "null" end' .heal/redcheck.json 2>/dev/null || echo null)
+          SIG=$(jq -r '.sig // ""' .heal/signature.json 2>/dev/null | tr -cd '0-9a-f' | head -c 12)
           jq -n --argjson guard "$GUARD_OK" --argjson review "$REVIEW_OK" --argjson untampered "$REVIEW_UNTAMPERED" \
             --argjson autofixed "$AUTOFIXED" --argjson fixer_failed "$FIXER_FAILED" --argjson triage "$TRIAGE_RAN" \
+            --arg guard_stage "$GUARD_STAGE" --argjson red "${RED:-null}" --arg sig "$SIG" \
             '{guard_ok: $guard, review_ok: $review, review_untampered: $untampered, autofixed: $autofixed,
-              fixer_failed: $fixer_failed, triage_ran: $triage}' > .heal/signals.json
+              fixer_failed: $fixer_failed, triage_ran: $triage, guard_stage: $guard_stage, red: $red, sig: $sig}' > .heal/signals.json
           # Agent cost, turns and time (captured after each agent step). null = unknown, never $0.
           u() { jq -c . "$HOOKS/usage-$1.json" 2>/dev/null || echo null; }
           jq -n --argjson t "$(u triage)" --argjson f "$(u fixer)" --argjson r "$(u judge)" '
@@ -488,6 +507,8 @@ jobs:
             .heal/costs.json
             .heal/changed.txt
             .heal/notice.md
+            .heal/signature.json
+            .heal/redcheck.json
 
       - name: Upload agent audit log
         if: always() && steps.sandbox.outcome == 'success'
@@ -520,6 +541,7 @@ jobs:
       HEAD_SHA: ${{ needs.heal.outputs.head }}
       DEFERRED: ${{ needs.heal.outputs.deferred }}
       STARTED: ${{ needs.heal.outputs.started }}
+      POLICY_SHA: ${{ needs.heal.outputs.policy }}
       MARKER_BASE: "self-heal:run route=${{ needs.heal.outputs.route }} head=${{ needs.heal.outputs.head }}"
       # Ignore any git config: hooks, credential helpers or URL rewrites must not see a token.
       GIT_CONFIG_GLOBAL: /dev/null
@@ -550,7 +572,7 @@ jobs:
           node "$KIT/bin/load-config.mjs" "$KIT/defaults.yml" ".self-heal-policy/${{ inputs.policy_dir }}/config.yml" > .heal/config.json
           echo "json=$(cat .heal/config.json)" >> "$GITHUB_OUTPUT"
           # Everything below reads the heal job's files as untrusted input.
-          for f in signals costs triage result verdict meta; do
+          for f in signals costs triage result verdict meta signature redcheck; do
             [ -f ".heal/$f.json" ] && ! jq -e 'type == "object"' ".heal/$f.json" > /dev/null 2>&1 && { echo "::warning::discarding malformed $f.json"; rm -f ".heal/$f.json"; }
           done
           true
@@ -584,13 +606,14 @@ jobs:
           export CEILING_REASONS="$(jq -r .reason .heal/policy.json)
           $(jq -r .reason .heal/budget.json)
           $(jq -r .reason .heal/earn.json)"
+          export GUARD_STAGE=$(jq -r '.guard_stage // ""' .heal/signals.json 2>/dev/null || true)
           export GUARD_OK=$(sig guard_ok) REVIEW_UNTAMPERED=$(sig review_untampered) AUTOFIXED=$(sig autofixed) FIXER_FAILED=$(sig fixer_failed)
           [ "$(sig review_ok)" = true ] || rm -f .heal/verdict.json
           [ "$(sig triage_ran)" = true ] && export TRIAGE_FILE=.heal/triage.json
           if [ "$STAGE" = crashed ] || [ "$(jq -r .go .heal/budget.json)" != true ] || [ "$(jq -r .go .heal/policy.json)" != true ]; then
-            why="the healing job failed before a decision"
-            [ "$STAGE" = crashed ] || why="$(jq -r '.reason' .heal/budget.json) $(jq -r '.reason' .heal/policy.json)"
-            jq -n --arg r "$why" '{action: "diagnose", reasons: [$r]}' > .heal/decision.json
+            why="the healing job failed before a decision"; stop=crashed
+            [ "$STAGE" = crashed ] || { why="$(jq -r '.reason' .heal/budget.json) $(jq -r '.reason' .heal/policy.json)"; stop=gate; }
+            jq -n --arg r "$why" --arg s "$stop" '{action: "diagnose", stop: $s, reasons: [$r]}' > .heal/decision.json
             echo "action=diagnose" >> "$GITHUB_OUTPUT"
           else
             node "$KIT/bin/heal.mjs" decide $cfg "$ROUTE" .heal | tee -a "$GITHUB_OUTPUT"
@@ -598,11 +621,11 @@ jobs:
           # A fix needs a patch, and the branch must not have moved since the heal job.
           action=$(jq -r .action .heal/decision.json)
           if { [ "$action" = auto ] || [ "$action" = propose ]; } && ! [ -s .heal/fix.patch ]; then
-            jq '.action = "diagnose" | .reasons += ["no patch was produced"]' .heal/decision.json > .heal/d.tmp && mv .heal/d.tmp .heal/decision.json
+            jq '.action = "diagnose" | .stop = "fixer" | .reasons += ["no patch was produced"]' .heal/decision.json > .heal/d.tmp && mv .heal/d.tmp .heal/decision.json
             echo "action=diagnose" >> "$GITHUB_OUTPUT"
           fi
           if [ "$action" = auto ] && [ "$(gh pr view "$PR" --json headRefOid --jq .headRefOid)" != "$HEAD_SHA" ]; then
-            jq '.action = "propose" | .reasons += ["the branch moved during the run, so it is proposed instead"]' .heal/decision.json > .heal/d.tmp && mv .heal/d.tmp .heal/decision.json
+            jq '.action = "propose" | .stop = "none" | .reasons += ["the branch moved during the run, so it is proposed instead"]' .heal/decision.json > .heal/d.tmp && mv .heal/d.tmp .heal/decision.json
             echo "action=propose" >> "$GITHUB_OUTPUT"
           fi
           jq . .heal/decision.json
@@ -610,15 +633,21 @@ jobs:
       - name: Marker fields (the outcome record)
         if: always()
         run: |
-          # Every value is sanitised to [a-z0-9.-]: markers are split on spaces and '='.
-          cls=$(jq -r '.classification // empty' .heal/result.json 2>/dev/null || true)
-          [ -n "$cls" ] || cls=$(jq -r '.classification // empty' .heal/triage.json 2>/dev/null || true)
-          cls=$(printf '%s' "${cls:-none}" | tr -cd 'a-z0-9-' | head -c 40)
-          cost=$(jq -r 'if (.total_cost_usd | type) == "number" then (.total_cost_usd * 10000 | round / 10000) else "null" end' .heal/costs.json 2>/dev/null || echo null)
-          cost=$(printf '%s' "$cost" | tr -cd '0-9.nul')
-          files=$( [ -f .heal/changed.txt ] && wc -l < .heal/changed.txt | tr -cd '0-9' || echo 0)
-          seconds=$(( $(date +%s) - ${STARTED:-$(date +%s)} ))
-          echo "MARKER_FIELDS=class=$cls cost=${cost:-null} seconds=$seconds files=${files:-0}" | tee -a "$GITHUB_ENV"
+          # One tested function builds the record (bin/ledger.mjs fields): every value is validated
+          # or sanitised to [a-z0-9.-], since everything it reads came from the heal job's artifact.
+          # Predefined Fix ids are read from the trusted context files.
+          mapfile -t ctx < <(jq -r '.agent.context_files[]?' .heal/config.json | sed 's|^|.self-heal-policy/|')
+          [ "$STAGE" = norepro ] && export STOP=none
+          f=$(node "$KIT/bin/ledger.mjs" fields .heal/config.json .heal "${ctx[@]}") || f="class=none"
+          echo "MARKER_FIELDS=$f" | tee -a "$GITHUB_ENV"
+          # Evidence a reviewer should see, from the same recorded values.
+          red=$(sed -n 's/.* red=\([a-z0-9]*\).*/\1/p' <<< " $f"); tests=$(sed -n 's/.* tests=\(-\{0,1\}[0-9]*\).*/\1/p' <<< " $f")
+          {
+            [ "$red" = 1 ] && echo "**Red on base:** the updated tests fail on the base branch code, as tests for the PR's new behaviour should."
+            [ "$red" = 0 ] && echo "⚠️ **Red on base:** the updated tests also pass on the base branch code, so the update may have loosened them. Check the assertions."
+            [ -n "$tests" ] && [ "$tests" -lt 0 ] 2>/dev/null && echo "⚠️ This fix removes $(( -tests )) test case(s)."
+            true
+          } > .heal/evidence.md
 
       - name: Push token
         id: app
@@ -663,6 +692,7 @@ jobs:
           {
             echo "🩹 **Self-heal pushed a fix** for \`$ROUTE\` (fix $((pushes + 1))/$max) — auto-applied: $(jq -r '.reasons | join("; ")' ../.heal/decision.json). Please review the commit; \`/heal revert\` undoes it."
             echo; sed 's/<!--/\&lt;!--/g' ../.heal/summary.md 2>/dev/null || true
+            [ -s ../.heal/evidence.md ] && { echo; cat ../.heal/evidence.md; }
             if [ -f ../.heal/verdict.json ]; then
               echo; echo "**Independent review:** $(jq -r '"\(.verdict) (\(.confidence))"' ../.heal/verdict.json | sed 's/<!--/\&lt;!--/g')"
               jq -r '.risks[]? | "- ⚠️ \(.)"' ../.heal/verdict.json | sed 's/<!--/\&lt;!--/g'
@@ -684,6 +714,7 @@ jobs:
             echo "🩹 **Self-heal proposes a fix** for \`$ROUTE\` — not applied. ([run]($RUN_URL))"
             echo; echo "_Not auto-applied: $(jq -r '.reasons | join("; ")' .heal/decision.json | sed 's/<!--/\&lt;!--/g')._"
             echo; sed 's/<!--/\&lt;!--/g' .heal/summary.md 2>/dev/null || true
+            [ -s .heal/evidence.md ] && { echo; cat .heal/evidence.md; }
             if [ -f .heal/verdict.json ]; then
               echo; echo "**Independent review:** $(jq -r '"\(.verdict) (\(.confidence))"' .heal/verdict.json | sed 's/<!--/\&lt;!--/g')"
               jq -r '.risks[]? | "- ⚠️ \(.)"' .heal/verdict.json | sed 's/<!--/\&lt;!--/g'
@@ -693,7 +724,7 @@ jobs:
             [ "$lines" -gt 300 ] && echo "… truncated — download the artifact for the full patch"
             echo '~~~'; echo; echo '</details>'
             echo
-            echo "**Apply:** comment \`/heal apply\` · **Reject:** \`/heal reject <why>\` (both need write access) · or locally:"
+            echo "**Apply:** comment \`/heal apply\` · **Reject:** \`/heal reject <reason> [note]\`, reason one of $(jq -r '.ledger.reject_reasons | map("`\(.)`") | join(", ")' .heal/config.json) (both need write access) · or locally:"
             echo '```sh'
             echo "gh run download ${{ github.run_id }} -R $REPO -n self-heal-patch -D .heal/proposal && git apply .heal/proposal/fix.patch"
             echo '```'
@@ -740,6 +771,7 @@ jobs:
             echo "| Review | \`$(jq -c '{verdict, confidence}' .heal/verdict.json 2>/dev/null || echo —)\` |"
             echo "| Agent cost | \`$(j .heal/costs.json)\` |"
             echo "| **Decision** | \`$(j .heal/decision.json)\` |"
+            echo "| Ledger record | \`${MARKER_FIELDS:-—}\` |"
             echo
             echo "<details><summary>Effective route config</summary>"
             echo; echo '```json'; jq --arg r "$ROUTE" '.routes[$r]' .heal/config.json; echo '```'; echo '</details>'

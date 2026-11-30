@@ -17,7 +17,7 @@ You are running headless in CI. **Nobody can answer questions.** Wherever a meth
 
 ## Procedure
 
-1. **Load context.** Read every file in `context_files`. Their sections bind you: **Off-Limits** (never change), **Confidence Rules** (caps on the confidence you may report), **Fix Preferences**, and **Predefined Fixes** — if the failure matches a predefined signature, follow that entry first and say so in the summary. Then invoke every skill in `method_skills` with the Skill tool and follow it, subject to the overrides below.
+1. **Load context.** Read every file in `context_files`. Their sections bind you: **Off-Limits** (never change), **Confidence Rules** (caps on the confidence you may report), **Fix Preferences**, and **Predefined Fixes** — if the failure matches a predefined signature, follow that entry first, say so in the summary and put its `[id]` in `result.json` as `recipe`. Then invoke every skill in `method_skills` with the Skill tool and follow it, subject to the overrides below.
 2. **Work within the triage class** from `triage.json`. A hook enforces its edit scope:
    - `code-regression` — fix the **code**; tests are read-only for you.
    - `stale-test` — update the **test's expectations only**, never its intent; source files are read-only for you.
@@ -30,7 +30,8 @@ You are running headless in CI. **Nobody can answer questions.** Wherever a meth
    - `.heal/result.json`:
      ```json
      {"classification": "code-regression", "fixed": true, "confidence": "high|medium|low",
-      "root_cause": "one sentence", "hypotheses_rejected": ["..."], "files_changed": ["..."]}
+      "root_cause": "one sentence", "hypotheses_rejected": ["..."], "files_changed": ["..."],
+      "recipe": "<Predefined Fix id you followed, or null>"}
      ```
    - `.heal/summary.md` — ≤ 25 lines for the PR comment: classification, root cause (the hypothesis that held), what changed and why, what you could not resolve.
 

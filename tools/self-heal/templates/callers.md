@@ -21,7 +21,8 @@ above, so the caller must grant both sets (as shown).
 
 ## Weekly outcome report
 Copy `.github/workflows/self-heal-ledger-report.yml` (schedule + manual). It reads the self-heal
-markers in PR comments and posts a per-route table to the run summary. Read-only.
+markers in PR comments and posts the outcome report (per-route table, where runs stopped, results
+per kit version, recurring failures, Predefined Fix use, lessons to write) to the run summary. Read-only.
 
 ## `/heal apply | reject | revert` (comment commands)
 Copy `.github/workflows/self-heal-commands.yml` as is: it runs on `issue_comment` (always from

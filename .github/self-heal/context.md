@@ -20,4 +20,4 @@
 - Fix the code the PR changed; don't refactor neighbours. No new dependencies (manifests are protected anyway).
 
 ## Predefined Fixes
-- `Cannot find module @rollup/rollup-linux-x64-gnu` or a sharp/`@img/sharp-linux-*` load error → `environment`: the lockfile omits Linux glibc binaries; CI must run `node scripts/ci/install-native-binaries.cjs` after `npm ci`. Never a code fix.
+- [native-binaries] `Cannot find module @rollup/rollup-linux-x64-gnu` or a sharp/`@img/sharp-linux-*` load error → `environment`: the lockfile omits Linux glibc binaries; CI must run `node scripts/ci/install-native-binaries.cjs` after `npm ci`. Never a code fix.
