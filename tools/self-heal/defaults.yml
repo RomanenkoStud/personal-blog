@@ -147,17 +147,33 @@ route_defaults:
   earn:
     min_accepted: 0
     window_days: 90
+  # Red on base (bin/redcheck.sh, stale-test fixes only): the tests the fix changed are dropped
+  # onto the PR's base code and the route's commands run there. They should fail; if they pass,
+  # the update may have loosened them. Recorded (`red=1|0`) and shown on the proposal, never gating.
+  # `link`: paths symlinked from the PR checkout into the base worktree (installed dependencies).
+  redcheck:
+    enabled: false
+    link: [node_modules]
 
-# Outcome ledger: the hidden markers in the bot's PR comments (route, class, agent cost, seconds,
-# files; plus applied / rejected / reverted from /heal commands). Read back by bin/ledger.mjs for
-# earned autonomy and the weekly report (workflows/self-heal-ledger.yml). Nothing else is stored.
+# Outcome ledger: the hidden markers in the bot's PR comments. Healing runs record class, agent
+# cost, seconds, files, the policy commit and fixer model, the failure signature, red on base,
+# test cases added − removed, the stage that stopped a run, and the Predefined Fix used; /heal
+# commands record applied / rejected / reverted with a reason code. Read back by bin/ledger.mjs
+# for earned autonomy and the weekly report (workflows/self-heal-ledger.yml). Nothing else is stored.
 ledger:
   report_window_days: 30
+  # First word of `/heal reject|revert`; anything else is recorded as `other`, with the text as a note.
+  reject_reasons: [wrong-fix, weakened-test, out-of-scope, not-a-bug, style, other]
+  # The failure signature hashes the first log line matching this (case-insensitive), normalised.
+  signature_pattern: '\b(error|errors|fail|failed|failure|assertionerror|exception|cannot|unexpected)\b|✗|×'
+  # A test case declaration, counted on added/removed lines of test files (the `tests` field).
+  test_case_pattern: '^\s*(it|test)(\.each\b.*?)?\s*[(`]'
 
 routes:
   tests:
     jobs: [unit-tests]
     skill: self-heal:heal-tests
+    redcheck: { enabled: true }
   build:
     jobs: [build]
     skill: self-heal:heal-build

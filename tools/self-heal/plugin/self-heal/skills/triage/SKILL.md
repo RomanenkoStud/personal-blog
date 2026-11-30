@@ -36,8 +36,10 @@ So a wrong `code-regression` or `stale-test` lets a fixer edit the wrong files, 
    ```json
    {"classification": "code-regression", "confidence": "high|medium|low",
     "first_error": "file:line message", "evidence": ["short, specific: what in the log/diff shows this"],
-    "suspect_files": ["src/…"], "intent": "one sentence: what the PR set out to do"}
+    "suspect_files": ["src/…"], "intent": "one sentence: what the PR set out to do",
+    "recipe": "native-binaries or null"}
    ```
+   `recipe` is the `[id]` of the Predefined Fix whose signature this failure matches, or `null`. Only an id that exists in the context files is recorded.
 6. If the class is `environment`, `flaky` or `unknown`, also write `.heal/summary.md` (≤ 20 lines, for the PR comment): the class, the first real error, the root cause as far as you can tell, and **exactly what a human must change** (e.g. "add `dayjs` to dependencies").
 
 ## Rules

@@ -7,8 +7,8 @@
 //   heal.mjs budget <config.json> <route> <head-sha> <commit-messages.txt> <comments.json>
 //   heal.mjs policy <config.json>                        (env PR_INFO = {draft, headRef, files})
 //   heal.mjs triage <config.json> <route> <triage.json>  (validate the triage agent's class → fixer scope)
-//   heal.mjs decide <config.json> <route> <heal-dir>      (env GUARD_OK, REVIEW_UNTAMPERED, CEILING, CEILING_REASONS,
-//                                                          AUTOFIXED, FIXER_FAILED, TRIAGE_FILE)
+//   heal.mjs decide <config.json> <route> <heal-dir>      (env GUARD_OK, GUARD_STAGE, REVIEW_UNTAMPERED, CEILING,
+//                                                          CEILING_REASONS, AUTOFIXED, FIXER_FAILED, TRIAGE_FILE)
 //   heal.mjs proposal <config.json> <comments.json> [run] (for /heal apply|reject)
 //   heal.mjs ledger <config.json> <comments.json>         (feedback counts per route)
 //
@@ -23,6 +23,8 @@ export const CLASSES = [...FIXABLE, 'environment', 'flaky', 'unknown'];
 const ROUTE_CLASSES = { build: ['code-regression', 'environment', 'flaky', 'unknown'] };
 export const RUN_ACTIONS = ['auto', 'propose', 'diagnose', 'no-repro'];
 const RANK = { low: 1, medium: 2, high: 3 };
+// Where a run that offered no fix stopped (the `stop` marker field). `none` = a fix was offered.
+export const STOPS = ['gate', 'crashed', 'autofix', 'triage', 'fixer', 'guard', 'verify', 'review', 'policy', 'none'];
 
 /** Map failed CI jobs to the single route to heal this run. */
 export function route(cfg, needs) {
@@ -137,43 +139,47 @@ export function triage(cfg, routeName, t) {
  * Config and PR policy set the ceiling; the agents' outputs can only lower it.
  * `autofix: true` means the route's deterministic autofix commands made it green, no agent.
  */
-export function decide(cfg, routeName, { result, verdict, guardOk, reviewUntampered, ceiling = 'auto', ceilingReasons = [], autofix = false, fixerFailed = false, triaged = null }) {
+export function decide(cfg, routeName, { result, verdict, guardOk, guardStage = '', reviewUntampered, ceiling = 'auto', ceilingReasons = [], autofix = false, fixerFailed = false, triaged = null }) {
   const r = cfg.routes[routeName];
   // ceiling may be a list ("auto,propose,auto"): PR policy, budget and earned autonomy each set one; the lowest wins.
   ceiling = String(ceiling).split(',').filter((c) => ACTIONS.includes(c)).reduce(lower, 'auto');
   const why = ceilingReasons.filter(Boolean);
+  // `stop` names the stage that ended a fix (diagnose only; `none` when a fix is offered).
+  const done = (d) => ({ ...d, stop: d.action === 'diagnose' ? d.stop ?? 'policy' : 'none' });
   const cap = (d) => {
     const action = lower(d.action, ceiling);
-    return action === d.action ? d : { action, reasons: [...d.reasons, `capped at ${ceiling}${why.length ? `: ${why.join('; ')}` : ''}`] };
+    return done(action === d.action ? d : { action, stop: 'policy', reasons: [...d.reasons, `capped at ${ceiling}${why.length ? `: ${why.join('; ')}` : ''}`] });
   };
+  // The heal job reports whether the guard itself or the re-run of the route's commands failed.
+  const failedAt = ['guard', 'verify'].includes(guardStage) ? guardStage : 'guard';
   if (autofix) {
-    if (!guardOk) return { action: 'diagnose', reasons: ['autofix output failed the guard or re-verification'] };
-    if (r.apply === 'diagnose') return { action: 'diagnose', reasons: ['route is diagnose-only'] };
+    if (!guardOk) return done({ action: 'diagnose', stop: failedAt, reasons: ['autofix output failed the guard or re-verification'] });
+    if (r.apply === 'diagnose') return done({ action: 'diagnose', stop: 'policy', reasons: ['route is diagnose-only'] });
     return cap({ action: r.autofix_apply, reasons: [`deterministic autofix (autofix_apply: ${r.autofix_apply})`] });
   }
   const reasons = [];
   // Triage ran (agent routes): its class bounds everything after it.
   if (triaged) {
     const t = triage(cfg, routeName, triaged);
-    if (!t.fixable) return { action: 'diagnose', reasons: [t.reason] };
+    if (!t.fixable) return done({ action: 'diagnose', stop: 'triage', reasons: [t.reason] });
     if (result?.fixed === true && result.classification !== t.classification)
-      return { action: 'diagnose', reasons: [`fixer disagreed with triage (${t.classification} → ${result.classification ?? 'none'})`] };
+      return done({ action: 'diagnose', stop: 'fixer', reasons: [`fixer disagreed with triage (${t.classification} → ${result.classification ?? 'none'})`] });
   }
   if (!result) {
     const why = !r.skill ? 'route has no agent and autofix did not help'
       : fixerFailed ? 'the fixer agent failed to start or crashed — see the run log'
       : 'fixer produced no result.json';
-    return { action: 'diagnose', reasons: [why] };
+    return done({ action: 'diagnose', stop: r.skill ? 'fixer' : 'autofix', reasons: [why] });
   }
   if (result.fixed !== true || !FIXABLE.includes(result.classification))
-    return { action: 'diagnose', reasons: [`classified ${result.classification ?? 'unknown'}, no fix offered`] };
-  if (!guardOk) return { action: 'diagnose', reasons: ['guardrail or re-verification failed'] };
+    return done({ action: 'diagnose', stop: 'fixer', reasons: [`classified ${result.classification ?? 'unknown'}, no fix offered`] });
+  if (!guardOk) return done({ action: 'diagnose', stop: failedAt, reasons: ['guardrail or re-verification failed'] });
   if (r.review.enabled) {
-    if (!reviewUntampered) return { action: 'diagnose', reasons: ['reviewer modified the working tree'] };
+    if (!reviewUntampered) return done({ action: 'diagnose', stop: 'review', reasons: ['reviewer modified the working tree'] });
     if (verdict?.verdict !== 'approve')
-      return { action: 'diagnose', reasons: ['independent review rejected the fix', ...(verdict?.reasons ?? [])] };
+      return done({ action: 'diagnose', stop: 'review', reasons: ['independent review rejected the fix', ...(verdict?.reasons ?? [])] });
   }
-  if (r.apply === 'diagnose') return { action: 'diagnose', reasons: ['route is diagnose-only'] };
+  if (r.apply === 'diagnose') return done({ action: 'diagnose', stop: 'policy', reasons: ['route is diagnose-only'] });
   if (r.apply !== 'auto') return cap({ action: 'propose', reasons: ['route requires a human to apply'] });
 
   const min = RANK[r.auto_apply.min_confidence] ?? RANK.high;
@@ -237,13 +243,14 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       result: readJson(`${dir}/result.json`),
       verdict: readJson(`${dir}/verdict.json`),
       guardOk: process.env.GUARD_OK === 'true',
+      guardStage: process.env.GUARD_STAGE || '',
       reviewUntampered: process.env.REVIEW_UNTAMPERED === 'true',
       ceiling: process.env.CEILING || 'auto',
       autofix: process.env.AUTOFIXED === 'true',
       fixerFailed: process.env.FIXER_FAILED === 'true',
     });
     writeFileSync(`${dir}/decision.json`, JSON.stringify(d, null, 2));
-    out({ action: d.action });
+    out({ action: d.action, stop: d.stop });
   } else if (cmd === 'proposal') {
     const [commentsFile, run = ''] = rest;
     process.stdout.write(JSON.stringify(proposal(JSON.parse(readFileSync(commentsFile, 'utf8')).flat(), run)));

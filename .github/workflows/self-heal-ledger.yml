@@ -1,6 +1,8 @@
 # Reusable: report self-heal outcomes. The ledger is the hidden markers in the bot's PR comments
-# (bin/ledger.mjs): this job reads them back and writes a per-route table to the run summary —
-# fix rate, auto / proposed / applied / rejected / reverted, median time, cost per fix.
+# (bin/ledger.mjs): this job reads them back and writes a report to the run summary — per route:
+# fix rate, auto / proposed / applied / rejected / reverted, median time, cost per fix, time to
+# decision, where runs stopped, reject reasons; plus results per kit version, recurring failure
+# signatures, Predefined Fix use, and every reject or revert as a lesson to write.
 # Read-only: no PR code, no agent, nothing written.
 name: self-heal-ledger
 
@@ -51,7 +53,9 @@ jobs:
           gh api "repos/$REPO/issues/comments?since=$since&per_page=100" --paginate --slurp > .ledger/comments.json
           node "$KIT/bin/ledger.mjs" records .ledger/comments.json > .ledger/records.jsonl
           echo "records: $(wc -l < .ledger/records.jsonl)"
-          node "$KIT/bin/ledger.mjs" report .ledger/comments.json "$days" | tee -a "$GITHUB_STEP_SUMMARY"
+          # Context files give the Predefined Fix ids, so unused ones show up too.
+          mapfile -t ctx < <(jq -r '.agent.context_files[]?' .ledger/config.json)
+          node "$KIT/bin/ledger.mjs" report .ledger/comments.json "$days" "${ctx[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Upload records
         uses: actions/upload-artifact@v4

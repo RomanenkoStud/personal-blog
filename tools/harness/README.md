@@ -61,13 +61,34 @@ The intake agent records instruction-shaped text under `suspicious:` and does no
 
 ## Use
 
+Install it once, for you, in this repo only. This writes the gitignored `.claude/settings.local.json`:
+
 ```bash
-claude --plugin-dir tools/harness/plugin/harness   # load for this session
-# or keep it enabled locally (.claude/ is gitignored here):
-#   /plugin marketplace add ./tools/harness/plugin   then   /plugin install harness@harness-kit
+claude plugin marketplace add ./tools/harness/plugin --scope local
+claude plugin install harness@harness-kit --scope local
+claude plugin details harness@harness-kit   # 2 skills, 8 agents, 1 PreToolUse hook
 ```
 
+`harness-kit` is a local-folder catalog, so the plugin is read in place from `tools/harness/plugin/harness`. Edits there take effect in the next session without reinstalling. For a single session without installing, use `claude --plugin-dir tools/harness/plugin/harness`.
+
 Then run `/harness:run 42` (a GitHub issue number), or `/harness:run BLOG-7 --text notes.md`.
+
+### From the phone (Remote Control)
+
+Claude, the hook, `runctl` and the worktrees all run on this machine. claude.ai/code and the Claude app only show the session. Permission prompts and questions are forwarded there and stay open until you answer, and that includes the hook's `ask` stops (approvals, push, `gh pr create`).
+
+```bash
+cd ~/projects/personal-blog
+claude remote-control --name harness --permission-mode default   # sessions here load the installed plugin
+```
+
+Open the session from the app. Type `/harness:run 42`, or if the app does not take the slash form, write "run the harness:run skill for issue 42".
+
+- Use `default` or `acceptEdits`, never `bypassPermissions` or `dontAsk`. The human stops depend on prompts reaching you.
+- `claude remote-control` has no `--plugin-dir`, which is why the plugin is installed above. To hand over a session started with `--plugin-dir` instead, type `/remote-control` inside it.
+- Keep the machine awake and the command running. On WSL, a sleeping Windows host stops it.
+  - It reconnects after short drops, but the server exits after about 10 minutes offline.
+  - `claude remote-control --continue` reattaches for about 4 hours.
 
 ```bash
 RC="node tools/harness/bin/runctl.mjs"

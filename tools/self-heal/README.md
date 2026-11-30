@@ -68,10 +68,23 @@ migrations: gate → snapshot (creds) → sandbox + firewall → reproduce → f
 | Command | Does | Checks |
 |---|---|---|
 | `/heal apply [run-id]` | Commits the latest (or given) open proposal | Marker from the bot's own comment; run is a `pull_request` run for the current head; head unchanged since the proposal; proposal not rejected or already applied; guard re-checks the stored patch; `max_attempts` |
-| `/heal reject <reason>` | Marks the latest open proposal rejected | Reason is recorded (escaped) |
-| `/heal revert` | `git revert`s the latest un-reverted `Self-Heal:` commit on the branch | Clean revert only; adds `Self-Heal-Revert:` + `Reverted-By:` trailers |
+| `/heal reject <reason> [note]` | Marks the latest open proposal rejected | `<reason>` is one of `ledger.reject_reasons` (`wrong-fix`, `weakened-test`, `out-of-scope`, `not-a-bug`, `style`, `other`); any other text becomes the note, with reason `other`. Both are recorded (escaped) |
+| `/heal revert [reason] [note]` | `git revert`s the latest un-reverted `Self-Heal:` commit on the branch | Clean revert only; adds `Self-Heal-Revert:` + `Reverted-By:` trailers; reason and note recorded as for reject |
 
-**Outcome ledger: the markers.** Every outcome is a hidden marker in a bot comment on the PR: `propose`, `auto`, `diagnose`, `no-repro` from healing runs, and `applied`, `rejected`, `reverted` from commands. A healing run's marker also carries the record: `class`, `cost` (agent `total_cost_usd`, or `null` if unknown), `seconds` and `files`, sanitised to `[a-z0-9.-]`. Nothing else is stored: no branch, database or service. `bin/ledger.mjs` reads the markers back from the repo's issue comments; only the bot's own comments count, the workflow writes the marker last, and the time and PR number come from GitHub, not from the marker. The weekly `self-heal-ledger.yml` job (or `workflow_dispatch`) posts a per-route table to the run summary: fix rate, auto / proposed / applied / rejected / reverted, median time, median cost per fix. Earned autonomy reads the same markers. Only healing-run markers count toward `max_runs`. Per-run detail (triage evidence, the judge's risks, the per-agent cost split) stays in the run's `self-heal-patch` artifact.
+**Outcome ledger: the markers.** Every outcome is a hidden marker in a bot comment on the PR: `propose`, `auto`, `diagnose`, `no-repro` from healing runs, and `applied`, `rejected`, `reverted` from commands. A healing run's marker also carries the record, built by one tested function (`ledger.mjs fields`) that validates or sanitises every value to `[a-z0-9.-]`:
+
+| Field | What | Computed by |
+|---|---|---|
+| `class` | triage or fixer class | agent, validated |
+| `cost`, `seconds`, `files` | agent `total_cost_usd` (`null` if unknown), wall time, files in the fix | workflow |
+| `policy`, `model` | policy commit (kit, skills, config, context) and fixer model, so a change shows up as a new version | heal job, before PR code runs; config |
+| `sig` | failure signature: the first error line of the failing run, normalised (ANSI, paths, numbers, hashes) and hashed | workflow, from the log; the line itself is in `signature.json` |
+| `red` | stale-test fixes: do the updated tests fail on the PR's base code? `1` yes, `0` no (they may have been loosened), `na` | `bin/redcheck.sh`, in a separate worktree (`routes.<r>.redcheck`) |
+| `tests` | test cases added − removed in test files (`ledger.test_case_pattern`) | `publish`, from the patch |
+| `stop` | where a run with no fix stopped: `gate`, `crashed`, `autofix`, `triage`, `fixer`, `guard`, `verify`, `review`, `policy`; `none` when a fix was offered | `decide()` |
+| `recipe` | the Predefined Fix used | agent, kept only if the id is in the trusted context files |
+
+`red` and a negative `tests` are also shown on the proposal, for the reviewer. Neither decides anything. Old markers read as `null` for fields they lack. Nothing else is stored: no branch, database or service. `bin/ledger.mjs` reads the markers back from the repo's issue comments; only the bot's own comments count, the workflow writes the marker last, and the time and PR number come from GitHub, not from the marker. The weekly `self-heal-ledger.yml` job (or `workflow_dispatch`) posts a report to the run summary: per route, fix rate, auto / proposed / applied / rejected / reverted, median time and cost per fix, time from proposal to decision, where runs stopped, reject reasons, red on base and fixes that removed test cases; results per kit version (policy commit and model); recurring failure signatures, flagged when no Predefined Fix covers them; which Predefined Fixes were used; and every reject and revert, with its note, as a lesson to write into `context.md` ("When X, do Y, because Z", the HARNESS convention). Earned autonomy reads the same markers. Only healing-run markers count toward `max_runs`. Per-run detail (triage evidence, the judge's risks, the per-agent cost split) stays in the run's `self-heal-patch` artifact.
 
 **Run summary.** Each healing run writes its route, PR policy, budget, autofix, fixer, guard, review, decision and the effective route config to the job summary (Nx's "Configurations" tab).
 
@@ -89,7 +102,7 @@ migrations: gate → snapshot (creds) → sandbox + firewall → reproduce → f
 
 ## Instructions file
 
-`agent.context_files` (here `.github/self-heal/context.md`) uses five sections the skills look for: **Context**, **Off-Limits**, **Confidence Rules** (caps the confidence fixer and judge may report, which gates auto-apply), **Fix Preferences**, **Predefined Fixes** (known error signature → classification and recipe, checked first). Template: `templates/context.md`. Paths that must be *enforced* belong in `guard.protected_paths`, not prose.
+`agent.context_files` (here `.github/self-heal/context.md`) uses five sections the skills look for: **Context**, **Off-Limits**, **Confidence Rules** (caps the confidence fixer and judge may report, which gates auto-apply), **Fix Preferences**, **Predefined Fixes** (known error signature → classification and recipe, checked first; each entry starts with an `[id]` that agents report as `recipe`). Template: `templates/context.md`. Paths that must be *enforced* belong in `guard.protected_paths`, not prose.
 
 ## Config
 

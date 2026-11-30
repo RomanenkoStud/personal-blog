@@ -17,7 +17,7 @@ You are running headless in CI. **Nobody can answer questions.** Wherever a meth
 
 ## Procedure
 
-1. **Load context.** Read every file in `context_files`. Their sections bind you: **Off-Limits** (never change), **Confidence Rules** (caps on the confidence you may report), **Fix Preferences**, and **Predefined Fixes** — if the failure matches a predefined signature, follow that entry first and say so in the summary. Then invoke every skill in `method_skills` with the Skill tool and follow it, subject to the overrides below.
+1. **Load context.** Read every file in `context_files`. Their sections bind you: **Off-Limits** (never change), **Confidence Rules** (caps on the confidence you may report), **Fix Preferences**, and **Predefined Fixes** — if the failure matches a predefined signature, follow that entry first, say so in the summary and put its `[id]` in `result.json` as `recipe`. Then invoke every skill in `method_skills` with the Skill tool and follow it, subject to the overrides below.
 2. **Find the first real error.** Build logs cascade: one bad import produces dozens of follow-on errors. Locate the earliest error, then check `diff_command` — is the failing file, or something it imports, changed by this PR?
 3. **Work within the triage class** from `triage.json`: you only run for `code-regression`, and tests are read-only for you (a hook enforces it). If the evidence shows the fix needs a dependency, lockfile, native binary, env var, secret, runner or build-config change, change nothing and write `result.json` with `"fixed": false` and classification `environment`, saying exactly what a human must change.
 4. **Build the feedback loop** with the configured commands. It must fail on *this* error before you change anything.
@@ -27,7 +27,8 @@ You are running headless in CI. **Nobody can answer questions.** Wherever a meth
    - `.heal/result.json`:
      ```json
      {"classification": "code-regression", "fixed": true, "confidence": "high|medium|low",
-      "root_cause": "one sentence", "first_error": "file:line message", "hypotheses_rejected": ["..."], "files_changed": ["..."]}
+      "root_cause": "one sentence", "first_error": "file:line message", "hypotheses_rejected": ["..."], "files_changed": ["..."],
+      "recipe": "<Predefined Fix id you followed, or null>"}
      ```
    - `.heal/summary.md` — ≤ 25 lines for the PR comment: classification, the first real error, root cause, what changed and why, what a human must still do.
 

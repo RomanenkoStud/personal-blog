@@ -2,8 +2,10 @@
 # which GitHub always runs from the default branch, so a PR cannot change what they do.
 #
 #   /heal apply [run-id]     commit the latest (or given) open proposal to the PR branch
-#   /heal reject <reason>    reject the latest open proposal (recorded as feedback)
-#   /heal revert             revert the latest self-heal fix commit on the branch (recorded)
+#   /heal reject <reason> [note]   reject the latest open proposal (recorded as feedback)
+#   /heal revert [reason] [note]   revert the latest self-heal fix commit on the branch (recorded)
+# <reason> is one of ledger.reject_reasons (wrong-fix, weakened-test, …); any other text is kept
+# as the note with reason `other`. The weekly report lists them as lessons to write.
 #
 # This is a privileged entry point, so it never runs PR code and never asks an agent:
 #   - the commenter must have write access; the PR must be open and from this repo
@@ -69,7 +71,7 @@ jobs:
           case "$perm" in admin|maintain|write) ;; *) echo "::notice::@$ACTOR lacks write access ($perm); ignoring"; exit 0;;
           esac
           case "$cmd" in apply|reject|revert) ;; *)
-            gh pr comment "$PR" --body "🩹 Unknown command. Use \`/heal apply [run-id]\`, \`/heal reject <reason>\` or \`/heal revert\`."; exit 0;;
+            gh pr comment "$PR" --body "🩹 Unknown command. Use \`/heal apply [run-id]\`, \`/heal reject <reason> [note]\` or \`/heal revert [reason] [note]\`."; exit 0;;
           esac
           gh api -X POST "repos/$REPO/issues/comments/$COMMENT_ID/reactions" -f content=eyes > /dev/null || true
           gh pr view "$PR" --json state,isCrossRepository,headRefName,headRefOid > .cmd/pr.json
@@ -77,9 +79,10 @@ jobs:
           [ "$(jq -r .isCrossRepository .cmd/pr.json)" = false ] || fail "PRs from forks are not supported"
           head_sha=$(jq -r .headRefOid .cmd/pr.json)
           node "$KIT/bin/load-config.mjs" "$KIT/defaults.yml" ".self-heal-policy/${{ inputs.policy_dir }}/config.yml" > .cmd/config.json
+          # Reason code (allowlisted) + the human's note, for the ledger.
+          TEXT="$rest" node "$KIT/bin/ledger.mjs" reason .cmd/config.json | sed 's/^reason=/reason_code=/' >> "$GITHUB_OUTPUT"
           {
             echo "cmd=$cmd"; echo "head=$head_sha"; echo "ref=$(jq -r .headRefName .cmd/pr.json)"
-            echo "reason<<EOF"; echo "${rest:-no reason given}"; echo "EOF"
           } >> "$GITHUB_OUTPUT"
           [ "$cmd" = revert ] && exit 0   # revert locates its commit after checkout
 
@@ -102,13 +105,16 @@ jobs:
       - name: Reject
         if: steps.find.outputs.cmd == 'reject'
         env:
-          REASON: ${{ steps.find.outputs.reason }}
-          MARKER: "<!-- self-heal:run route=${{ steps.find.outputs.route }} head=${{ steps.find.outputs.proposed_head }} action=rejected run=${{ steps.find.outputs.run }} -->"
+          CODE: ${{ steps.find.outputs.reason_code }}
+          NOTE: ${{ steps.find.outputs.note }}
+          MARKER: "<!-- self-heal:run route=${{ steps.find.outputs.route }} head=${{ steps.find.outputs.proposed_head }} action=rejected run=${{ steps.find.outputs.run }} reason=${{ steps.find.outputs.reason_code }} -->"
         run: |
           gh api -X POST "repos/$REPO/issues/comments/$COMMENT_ID/reactions" -f content=+1 > /dev/null || true
-          printf '🩹 Proposal from run %s (`%s`) rejected by @%s: %s\n\n%s\n' \
-            "${{ steps.find.outputs.run }}" "${{ steps.find.outputs.route }}" "$ACTOR" "$REASON" "$MARKER" \
-            | gh pr comment "$PR" --body-file -
+          {
+            printf '🩹 Proposal from run %s (`%s`) rejected by @%s (`%s`).\n' "${{ steps.find.outputs.run }}" "${{ steps.find.outputs.route }}" "$ACTOR" "$CODE"
+            [ -n "$NOTE" ] && printf '\nNote: %s\n' "$NOTE"
+            printf '\n%s\n' "$MARKER"
+          } | gh pr comment "$PR" --body-file -
 
       # ── apply / revert: need the PR branch ───────────────────────────────
       - name: Checkout PR head
@@ -195,6 +201,8 @@ jobs:
           REF: ${{ steps.find.outputs.ref }}
           ROUTE: ${{ steps.find.outputs.route || steps.revert.outputs.route }}
           SRC_RUN: ${{ steps.find.outputs.run || steps.revert.outputs.run }}
+          CODE: ${{ steps.find.outputs.reason_code }}
+          NOTE: ${{ steps.find.outputs.note }}
           RETRIGGERS: ${{ steps.app.outputs.token != '' || secrets.SELF_HEAL_TOKEN != '' }}
         run: |
           git config user.name "self-heal[bot]"
@@ -208,11 +216,13 @@ jobs:
               echo "🩹 Applied the \`$ROUTE\` fix from run $SRC_RUN as ${new:0:7}, requested by @$ACTOR. ([run]($RUN_URL)) \`/heal revert\` undoes it."
               action=applied
             else
-              echo "🩹 Reverted self-heal fix ${{ steps.revert.outputs.sha }} (\`$ROUTE\`) as ${new:0:7}, requested by @$ACTOR. ([run]($RUN_URL))"
+              echo "🩹 Reverted self-heal fix ${{ steps.revert.outputs.sha }} (\`$ROUTE\`) as ${new:0:7}, requested by @$ACTOR (\`$CODE\`). ([run]($RUN_URL))"
+              [ -n "$NOTE" ] && { echo; printf 'Note: %s\n' "$NOTE"; }
               action=reverted
             fi
             [ "$RETRIGGERS" = true ] || echo "_CI will not re-run on this push (pushed with GITHUB_TOKEN). Configure a self-heal GitHub App or \`SELF_HEAL_TOKEN\`._"
-            echo; echo "<!-- self-heal:run route=$ROUTE head=$new action=$action run=$SRC_RUN -->"
+            extra=""; [ "$action" = reverted ] && extra=" reason=$CODE"
+            echo; echo "<!-- self-heal:run route=$ROUTE head=$new action=$action run=$SRC_RUN$extra -->"
           } | gh pr comment "$PR" --body-file -
 
       - name: Report unexpected failure

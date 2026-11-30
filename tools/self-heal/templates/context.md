@@ -22,5 +22,7 @@
   over casts", "no new dependencies".
 
 ## Predefined Fixes
-<!-- Known failure → known fix. The fixer checks these first; most CI pain is repeats. -->
-- `<error signature>` → `<classification>`: <what to do / what to tell the human>.
+<!-- Known failure → known fix. The fixer checks these first; most CI pain is repeats.
+     Start each entry with a short id in brackets: agents report the id they used, and the
+     weekly ledger report shows which fixes are used and which recurring failures have none. -->
+- [<id>] `<error signature>` → `<classification>`: <what to do / what to tell the human>.
