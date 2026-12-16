@@ -38,6 +38,38 @@ jobs:
       - uses: ./.github/actions/setup
       - run: npm run build
 
+  # Drift checks. Deliberately unrouted (not in heal.needs): each prints its own fix, and
+  # routing them to deterministic healers is a follow-up. They need no secrets.
+  lockfile-check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      # Not the shared setup action: its `npm ci` would fail before the fix message prints.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node scripts/ci/check-lockfile.mjs
+
+  worker-types-check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      - run: node scripts/ci/check-worker-types.mjs
+
+  schema-check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      - run: npx vitest run --config scripts/ci/vitest.schema-check.config.ts
+
   # Self-healing (tools/self-heal): one entry point for every job above; config in
   # .github/self-heal/config.yml routes each failed job to its healer.
   heal:
